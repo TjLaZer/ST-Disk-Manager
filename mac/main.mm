@@ -1,0 +1,564 @@
+// ST Disk Manager for macOS - by TjLaZer 2026
+// Native Cocoa interface on the same disk, picture, unpacking and crunching code as the Windows version.
+#include "ui.h"
+#include "../src/crunch.h"
+#include "../src/disasm.h"
+#include "../src/pack.h"
+#include "miniz.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <dirent.h>
+#include <fcntl.h>
+#include <memory>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define VER "1.2"
+enum { CM_WINDOW_CLOSE = 2300 };
+static const char* APP = "ST Disk Manager";
+@class Ctl, Table, Bar, Strip, Root; @interface Ctl : NSObject @end
+struct Part { std::string name; unsigned cluster; };
+static struct { Disk disk; bool open = false, dirty = false, msa = false, backed = false; std::string path, title; std::vector<Part> cwd; std::vector<DirEnt> items; } A;
+struct Snap { Bytes img; std::vector<Part> cwd; bool dirty; std::string what; };
+static std::vector<Snap> undoS, redoS;
+static struct { std::string hatari, upx; bool bak = true, packAsk = true; int pack = 0; double split = 0; std::vector<std::string> recent; } S;
+static struct { bool valid = false; DirEnt e; Bytes data; Pic pic; Sound snd; Kind kind = K_DATA; std::string head, info; } P;
+static NSWindow* win; static Ctl* ctl; static Table* table; static NSScrollView *tableS, *textS, *codeS, *hexS; static NSTextView *textV, *codeV; static HexView* hexV; static PicView* picV; static NSSegmentedControl* tabs; static NSButton* playB; static Root* root; static Bar* bar; static Strip *pathV, *headV, *statV; static NSMenu* recentM; static NSSound* playing;
+static std::string statMsg; static int sortCol = -1; static bool sortDown = false, busy = false;
+
+// ------------------------------------------------------------ files on the Mac
+static std::string baseName(const std::string& p) { size_t s = p.rfind('/'); return s == std::string::npos ? p : p.substr(s + 1); }
+static std::string dirName(const std::string& p) { size_t s = p.rfind('/'); return s == std::string::npos ? "." : p.substr(0, s); }
+static bool exists(const std::string& p) { struct stat s; return !p.empty() && stat(p.c_str(), &s) == 0; }
+static bool isDirP(const std::string& p) { struct stat s; return stat(p.c_str(), &s) == 0 && S_ISDIR(s.st_mode); }
+static Bytes readFile(const std::string& p) {
+    FILE* f = fopen(p.c_str(), "rb"); if (!f) throw Err("Could not open " + baseName(p) + "."); struct stat s; fstat(fileno(f), &s); if (s.st_size > 64 << 20) { fclose(f); throw Err(baseName(p) + " is too big."); }
+    Bytes b((size_t)s.st_size); size_t n = b.empty() ? 0 : fread(b.data(), 1, b.size(), f); fclose(f); if (n != b.size()) throw Err("Could not read " + baseName(p) + "."); return b;
+}
+static void writeFile(const std::string& p, const Bytes& b) {       // through a temporary file, so a failed save never damages the original
+    std::string t = p + ".tmp~"; FILE* f = fopen(t.c_str(), "wb"); if (!f) throw Err("Could not write to " + p + ".\n\nCheck that the folder is not locked, and that macOS lets this app use it (Privacy & Security, Files and Folders).");
+    bool ok = b.empty() || fwrite(b.data(), 1, b.size(), f) == b.size(); ok &= fclose(f) == 0; struct stat s; if (stat(p.c_str(), &s) == 0) chmod(t.c_str(), s.st_mode & 0777); if (!ok || rename(t.c_str(), p.c_str())) { unlink(t.c_str()); throw Err("Could not write " + baseName(p) + ".\n\nThe disk may be full, or the file locked."); }
+}
+static void toDos(time_t t, uint16_t& d, uint16_t& m) { struct tm x; localtime_r(&t, &x); int y = std::clamp(x.tm_year - 80, 0, 119); d = y << 9 | (x.tm_mon + 1) << 5 | x.tm_mday; m = x.tm_hour << 11 | x.tm_min << 5 | x.tm_sec / 2; }
+static void nowSt(uint16_t& d, uint16_t& t) { toDos(time(nullptr), d, t); }
+static std::string tempRoot() { std::string d = us(NSTemporaryDirectory()); if (d.empty() || d.back() != '/') d += '/'; return d + "STDiskManager"; }
+static std::string tempDir(const char* sub) { static int n; std::string d = tempRoot(); mkdir(d.c_str(), 0700); d += "/" + std::to_string(getpid()); mkdir(d.c_str(), 0700); d += "/" + std::string(sub) + std::to_string(++n); mkdir(d.c_str(), 0700); return d; }
+static void cleanTemp() { std::string d = tempRoot(); DIR* h = opendir(d.c_str()); if (!h) return; std::vector<std::string> del; while (dirent* e = readdir(h)) { int id = atoi(e->d_name); struct stat s; if (id > 0 && stat((d + "/" + e->d_name).c_str(), &s) == 0 && time(nullptr) - s.st_mtime > 86400 && kill(id, 0) != 0) del.push_back(d + "/" + e->d_name); } closedir(h); for (auto& p : del) [[NSFileManager defaultManager] removeItemAtPath:ns(p) error:nullptr]; }
+static int runTool(const std::vector<std::string>& a, std::string* out) {       // no shell, so any file name is safe
+    int p[2]; if (pipe(p)) return -1; std::vector<char*> v; for (auto& s : a) v.push_back((char*)s.c_str()); v.push_back(nullptr); pid_t k = fork(); if (k < 0) return -1;
+    if (!k) { dup2(p[1], 1); dup2(p[1], 2); close(p[0]); close(p[1]); execv(v[0], v.data()); _exit(127); } close(p[1]); char b[4096]; ssize_t n; while ((n = read(p[0], b, sizeof b)) > 0) if (out) out->append(b, n); close(p[0]); int st = 0; waitpid(k, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+// ------------------------------------------------------------ settings
+static std::string pref(const char* k, const char* def = "") { NSString* s = [[NSUserDefaults standardUserDefaults] stringForKey:ns(k)]; return s ? us(s) : def; }
+static void setPref(const char* k, const std::string& v) { [[NSUserDefaults standardUserDefaults] setObject:ns(v) forKey:ns(k)]; }
+static void loadSettings() { S.hatari = pref("Emulator"); S.upx = pref("UPX"); S.bak = pref("Backup", "1") == "1"; S.pack = std::clamp(atoi(pref("Crunch", "0").c_str()), 0, 2); S.packAsk = pref("CrunchAsk", "1") == "1"; S.split = atof(pref("Split", "0").c_str()); for (int i = 0; i < 9; i++) { std::string r = pref(("Recent" + std::to_string(i)).c_str()); if (!r.empty()) S.recent.push_back(r); }
+    if (S.hatari.empty()) for (auto p : { "/Applications/Hatari.app", "/Applications/Hatari/Hatari.app" }) if (exists(p)) { S.hatari = p; break; } if (S.upx.empty()) for (auto p : { "/opt/homebrew/bin/upx", "/usr/local/bin/upx", "/opt/local/bin/upx" }) if (exists(p)) { S.upx = p; break; } }
+static void saveSettings() { setPref("Emulator", S.hatari); setPref("UPX", S.upx); setPref("Backup", S.bak ? "1" : "0"); setPref("Crunch", std::to_string(S.pack)); setPref("CrunchAsk", S.packAsk ? "1" : "0"); setPref("Split", std::to_string(S.split)); for (size_t i = 0; i < 9; i++) setPref(("Recent" + std::to_string(i)).c_str(), i < S.recent.size() ? S.recent[i] : ""); [[NSUserDefaults standardUserDefaults] synchronize]; }
+
+// ------------------------------------------------------------ what is it?
+static Kind kindFromName(const std::string& n) {
+    std::string x = " " + extOf(n) + " "; auto in = [&](const char* l) { return x != "  " && std::string(l).find(x) != std::string::npos; };
+    if (in(" PRG TOS TTP APP GTP ACC PRX ACX CPX SYS ")) return K_PROG; if (in(" PI1 PI2 PI3 PC1 PC2 PC3 NEO SPU SPC TNY TN1 TN2 TN3 CA1 CA2 CA3 IMG IFF LBM ART DOO ")) return K_PIC; if (in(" TXT DOC ME ASC INF S C H BAS LST DOK ASM INC NFO DIZ 1ST HLP PAS BAT CFG ")) return K_TEXT; if (in(" AVR WAV SND SAM SPL SMP SVX 8SV ")) return K_SOUND; if (in(" ZIP LZH LHA ARC ZOO LZS ")) return K_ARC; return K_DATA;
+}
+static std::string kindLabel(const std::string& n, Kind k) {
+    static const std::map<std::string, const char*> m = { {"PRG","GEM program"},{"APP","GEM program"},{"TOS","TOS program"},{"TTP","TOS program, takes parameters"},{"GTP","GEM program, takes parameters"},{"ACC","Desk accessory"},{"RSC","GEM resource"},{"INF","Settings"},{"SYS","System file"},{"ZIP","ZIP archive"},{"LZH","LZH archive"},{"LHA","LZH archive"},{"PI1","Degas, low res"},{"PI2","Degas, medium res"},{"PI3","Degas, high res"},{"PC1","Degas packed, low res"},{"PC2","Degas packed, medium res"},{"PC3","Degas packed, high res"},{"NEO","NEOchrome picture"},{"SPU","Spectrum 512 picture"},{"SPC","Spectrum 512 picture"},{"SND","Sound or SNDH music"},{"MOD","Music module"},{"BAS","BASIC program"},{"FNT","Font"} };
+    if (k == K_FOLDER) return "Folder"; auto i = m.find(extOf(n)); if (i != m.end()) return i->second; static const char* d[] = { "", "Folder", "Program", "Picture", "Text", "Sound", "Archive", "Data" }; return d[k];
+}
+static bool looksText(const Bytes& b) { if (b.empty()) return true; size_t n = std::min<size_t>(b.size(), 8192), bad = 0, hi = 0; for (size_t i = 0; i < n; i++) { uint8_t c = b[i]; if (!c && i + 1 < b.size()) return false; if (c < 32 && c != 9 && c != 10 && c != 13 && c != 27 && c != 26 && c != 12) bad++; if (c > 127) hi++; } return bad * 50 <= n && hi * 4 <= n; }
+static std::string plain(const std::string& s) { std::string o; for (size_t i = 0; i < s.size(); i++) { if (s[i] == '\r') { o += '\n'; if (i + 1 < s.size() && s[i + 1] == '\n') i++; } else o += s[i] ? s[i] : ' '; } return o; }      // one kind of line end
+static bool isProgram(const Bytes& b) { return b.size() > 28 && b[0] == 0x60 && b[1] == 0x1A && (uint64_t)be32(&b[2]) + be32(&b[6]) + 28 <= b.size() + 2; }
+static std::string programInfo(const Bytes& b) { uint32_t t = be32(&b[2]), d = be32(&b[6]), s = be32(&b[10]), y = be32(&b[14]), f = be32(&b[22]); std::string r = fmt("Code %u, data %u, workspace %u bytes", t, d, s); if (y) r += fmt(", symbols %u", y); if (f & 7) r += std::string("\nFlags:") + (f & 1 ? " fast load" : "") + (f & 2 ? " TT-RAM load" : "") + (f & 4 ? " TT-RAM memory" : ""); return r; }
+static std::string codeText(const Bytes& b, size_t lines) { if (b.empty()) return ""; if (!isProgram(b)) return stU(plain(listing68k(b.data(), b.size(), 0, lines))); std::string i = programInfo(b); size_t p; while ((p = i.find('\n')) != std::string::npos) i.replace(p, 1, ". "); return "; " + i + "\n; Addresses count from the start of the program's code\n\n" + stU(plain(listing68k(&b[28], std::min<size_t>(be32(&b[2]), b.size() - 28), 0, lines))); }
+
+// ------------------------------------------------------------ views
+@interface Table : NSTableView @end
+@interface Bar : NSView { @public int down, hot; } @end
+@interface Strip : NSView @end
+@interface Root : Flip { @public bool drag; } @end
+@interface Ctl (Fwd) - (void)cmd:(id)s; - (void)tab:(id)s; - (void)play:(id)s; - (void)open:(id)s; @end
+static void command(int id); static void refresh(const std::string& sel = ""); static void loadPreview(); static bool enabled(int id); static void onDrop(std::vector<std::string> v, int row, bool own); static NSMenu* contextMenu();
+static unsigned curDir() { return A.cwd.empty() ? 0 : A.cwd.back().cluster; }
+static int upRow() { return A.cwd.empty() ? 0 : 1; }          // the ".." line takes row 0 inside folders
+static void redraw() { [bar setNeedsDisplay:YES]; [pathV setNeedsDisplay:YES]; [statV setNeedsDisplay:YES]; [headV setNeedsDisplay:YES]; }
+static void status(const std::string& s) { statMsg = s; [statV setNeedsDisplay:YES]; }
+static void updateState() { [win setTitle:ns(A.open ? A.title + " - " + APP : APP)]; [win setDocumentEdited:A.dirty]; [win setRepresentedFilename:ns(A.path)]; redraw(); }
+template<class F> static bool change(const std::string& what, F f) {      // every edit goes through here: undo on success, rollback on failure
+    Snap s{ A.disk.img, A.cwd, A.dirty, what }; try { f(); } catch (Err& e) { A.disk.img = s.img; A.disk.mount(); refresh(); errorBox(e.what()); return false; }
+    if (A.disk.img == s.img) return true; undoS.push_back(std::move(s)); if (undoS.size() > 30) undoS.erase(undoS.begin()); redoS.clear(); A.dirty = true; return true;
+}
+static void swapUndo(std::vector<Snap>& from, std::vector<Snap>& to, const char* verb) { if (from.empty()) return; Snap s = std::move(from.back()); from.pop_back(); to.push_back({ A.disk.img, A.cwd, A.dirty, s.what }); A.disk.img = s.img; A.cwd = s.cwd; A.dirty = s.dirty; A.disk.note.clear(); A.disk.mount(); refresh(); status(verb + s.what); }
+static bool needDisk() { if (!A.open) { status("Open or create a disk first."); NSBeep(); } return A.open; }
+static bool needDos() { if (!needDisk()) return false; if (!A.disk.dos) { errorBox("This disk has no GEMDOS file system, so it has no files to work with.\n\nMany games are like this. You can still look at the boot sector and edit sectors."); return false; } return true; }
+static std::vector<int> selection(bool up = false) { std::vector<int> r; NSIndexSet* s = [table selectedRowIndexes]; for (NSUInteger i = [s firstIndex]; i != (NSUInteger)NSNotFound; i = [s indexGreaterThanIndex:i]) { int k = (int)i - upRow(); if ((k >= 0 && k < (int)A.items.size()) || (up && k < 0)) r.push_back(k); } return r; }
+static std::vector<DirEnt> selected() { std::vector<DirEnt> r; if (A.open && A.disk.dos) for (int i : selection()) r.push_back(A.items[i]); return r; }
+static void selectRow(int r) { [table selectRowIndexes:[NSIndexSet indexSetWithIndex:r] byExtendingSelection:NO]; [table scrollRowToVisible:r]; }
+static std::string stDate(uint16_t d, uint16_t t) { return d ? fmt("%04d-%02d-%02d %02d:%02d", 1980 + (d >> 9), d >> 5 & 15, d & 31, t >> 11, t >> 5 & 63) : ""; }
+static void refresh(const std::string& sel) {
+    busy = true; A.items.clear();
+    if (A.open && A.disk.dos) { A.items = A.disk.list(curDir()); auto& v = A.items; std::stable_sort(v.begin(), v.end(), [](const DirEnt& a, const DirEnt& b) { if (a.isDir() != b.isDir()) return a.isDir(); int c = 0; uint32_t x = a.date << 16 | a.time, y = b.date << 16 | b.time; switch (sortCol) { case 0: c = a.name.compare(b.name); break; case 1: c = a.size < b.size ? -1 : a.size > b.size; break; case 2: c = extOf(a.name).compare(extOf(b.name)); break; case 3: c = x < y ? -1 : x > y; break; } return sortDown ? c > 0 : c < 0; }); }
+    [table reloadData]; [table deselectAll:nil]; if (!sel.empty()) for (size_t i = 0; i < A.items.size(); i++) if (A.items[i].name == sel) { selectRow((int)i + upRow()); break; }
+    busy = false; updateState(); loadPreview();
+}
+static void enterDir(const DirEnt& e) { if (e.cluster < 2) { errorBox("This folder is damaged.\n\nRun Check Disk from the Disk menu."); return; } A.cwd.push_back({ e.name, e.cluster }); statMsg.clear(); refresh(); }
+static void goUp() { if (A.cwd.empty()) return; std::string n = A.cwd.back().name; A.cwd.pop_back(); statMsg.clear(); refresh(n); }
+
+struct Btn { Art a; const char* t; int id; bool gap; const char* hint; };
+static const Btn BTN[] = {
+    { A_NEW, "New", CM_NEW, false, "Create an empty disk" }, { A_OPEN, "Open", CM_OPEN, false, "Open an ST, MSA, DIM or STX disk image" }, { A_SAVE, "Save", CM_SAVE, false, "Save the disk image" },
+    { A_ADD, "Add", CM_ADD, true, "Copy files from the Mac onto the disk" }, { A_ADDDIR, "Add folder", CM_ADDFOLDER, false, "Copy a whole folder from the Mac onto the disk" }, { A_EXTRACT, "Extract", CM_EXTRACT, false, "Copy the selected files to the Mac" }, { A_FOLDER, "New folder", CM_NEWFOLDER, false, "Make an empty folder on the disk" }, { A_DELETE, "Delete", CM_DELETE, false, "Delete the selected files" },
+    { A_VIEW, "View", CM_VIEW, true, "Look at the file in its own window" }, { A_EDIT, "Edit", CM_EDIT, false, "Change the file as text or hex" }, { A_UNPACK, "Unpack", CM_UNPACK, false, "Unpack a crunched file or an archive" }, { A_PICTURE, "Picture", CM_PICTURE, false, "Turn a Mac picture into an ST screen on the disk" },
+    { A_BOOT, "Boot", CM_BOOT, true, "Look at the boot sector, or add a boot message" }, { A_CHECK, "Check", CM_CHECK, false, "Look for errors on the disk" }, { A_TEST, "Test", CM_TEST, false, "Start the disk in Hatari" },
+};
+static const int NBTN = sizeof BTN / sizeof *BTN;
+@implementation Bar
+- (id)initWithFrame:(NSRect)r { self = [super initWithFrame:r]; down = hot = -1;
+#ifndef GNUSTEP
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:r options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
+#endif
+    return self; }
+- (BOOL)isFlipped { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)e { return YES; }
+- (NSRect)rect:(int)i { double W = [self bounds].size.width, w = std::min((W - 12 - 3 * 13) / NBTN, 68.0), x = 6; for (int k = 0; k <= i; k++) { if (BTN[k].gap) x += 13; if (k < i) x += w; } return NSMakeRect(x, 4, w, [self bounds].size.height - 9); }
+- (int)hit:(NSEvent*)e { NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil]; for (int i = 0; i < NBTN; i++) if (NSPointInRect(p, [self rect:i])) return i; return -1; }
+- (void)mouseMoved:(NSEvent*)e { int k = [self hit:e]; if (k == hot) return; hot = k; status(k >= 0 ? BTN[k].hint : ""); [self setNeedsDisplay:YES]; }
+- (void)mouseExited:(NSEvent*)e { hot = -1; status(""); [self setNeedsDisplay:YES]; }
+- (void)mouseDown:(NSEvent*)e { down = [self hit:e]; if (down >= 0 && !enabled(BTN[down].id)) down = -1; [self setNeedsDisplay:YES]; }
+- (void)mouseUp:(NSEvent*)e { int d = down; down = -1; [self setNeedsDisplay:YES]; if (d >= 0 && d == [self hit:e]) [ctl performSelector:@selector(later:) withObject:[NSNumber numberWithInt:BTN[d].id] afterDelay:0]; }
+- (void)drawRect:(NSRect)r {
+    NSRect b = [self bounds]; [[NSColor windowBackgroundColor] set]; NSRectFill(b); [rgb(0x267856) set]; NSRectFill(NSMakeRect(0, b.size.height - 2, b.size.width, 2));
+    for (int i = 0; i < NBTN; i++) {
+        NSRect q = [self rect:i]; bool on = enabled(BTN[i].id); double w = q.size.width, x = q.origin.x; if (BTN[i].gap) { [rgb(0x808080, .35) set]; NSRectFill(NSMakeRect(x - 7, 9, 1, b.size.height - 22)); }
+        if (on && (i == hot || i == down)) { [rgb(0x26A06C, i == down ? .40 : .20) set]; NSBezierPath* p = [NSBezierPath bezierPath]; [p appendBezierPathWithRect:NSMakeRect(x + 1, 3, w - 2, b.size.height - 9)]; [p fill]; }
+        double s = std::min(34.0, w - 4); drawArt(BTN[i].a, x + (w - s) / 2, 7 + (i == down), s, on); [ns(BTN[i].t) drawInRect:NSMakeRect(x - 2, b.size.height - 22, w + 4, 15) withAttributes:attrs(ui(11), on ? [NSColor controlTextColor] : [NSColor disabledControlTextColor], 1)];
+    }
+}
+@end
+@implementation Strip
+- (BOOL)isFlipped { return YES; }
+- (void)mouseDown:(NSEvent*)e { if (self == pathV) goUp(); }
+- (void)drawRect:(NSRect)r {
+    NSRect b = [self bounds]; double W = b.size.width, H = b.size.height; [[NSColor windowBackgroundColor] set]; NSRectFill(b); NSColor* c = [NSColor controlTextColor];
+    if (self == pathV) { if (!A.open) return; drawArt(A.cwd.empty() ? A_DISK : A_UP, 7, 5, 17); std::string s = A.disk.dos ? "A:\\" : "No file system"; for (auto& p : A.cwd) s += stU(p.name) + "\\"; [ns(s) drawInRect:NSMakeRect(30, 5, W - 34, 18) withAttributes:attrs(ui(13, true), c)]; return; }
+    if (self == headV) { if (P.head.empty()) return; drawArt(P.kind == K_UP ? A_DISK : artFor(P.kind), 9, 9, 34); double w = W - 56 - (P.snd.ok() ? 80 : 4); [ns(P.head) drawInRect:NSMakeRect(52, 7, w, 20) withAttributes:attrs(ui(15, true), c)]; [ns(P.info) drawInRect:NSMakeRect(52, 28, w, 17) withAttributes:attrs(ui(12), c)]; return; }
+    [rgb(0x808080, .35) set]; NSRectFill(NSMakeRect(0, 0, W, 1)); double tw = W - 16;
+    if (A.open && A.disk.dos) { uint32_t tot = A.disk.totalBytes(), fr = A.disk.freeBytes(); double x = W - 160; [rgb(0x808080, .3) set]; NSRectFill(NSMakeRect(x, 8, 150, H - 15)); [rgb(tot && fr * 10ull < tot ? 0xD9452F : 0x268C60) set]; if (tot) NSRectFill(NSMakeRect(x, 8, 150.0 * (tot - fr) / tot, H - 15)); [ns(commas(fr) + " bytes free") drawInRect:NSMakeRect(x - 170, 5, 162, 16) withAttributes:attrs(ui(12), c, 2)]; tw = W - 350; }
+    std::string s = statMsg; if (s.empty() && A.open && A.disk.dos) { auto v = selected(); uint32_t z = 0; for (auto& e : v) z += e.size; s = v.empty() ? fmt("%d item(s)", (int)A.items.size()) : fmt("%d selected, ", (int)v.size()) + commas(z) + " bytes"; } if (s.empty() && !A.open) s = "Drop a disk image here to open it"; [ns(s) drawInRect:NSMakeRect(8, 5, tw, 16) withAttributes:attrs(ui(12), c)];
+}
+@end
+@implementation Table
+- (void)keyDown:(NSEvent*)e {
+    NSString* s = [e charactersIgnoringModifiers]; unichar c = [s length] ? [s characterAtIndex:0] : 0; bool cm = [e modifierFlags] & NSEventModifierFlagCommand, sh = [e modifierFlags] & NSEventModifierFlagShift; int id = 0;
+    switch (c) { case 13: case 3: id = CM_ENTER; break; case ' ': id = CM_VIEW; break; case 8: case 127: id = cm ? CM_DELETE : CM_UP; break; case 0xF728: id = CM_DELETE; break; case 0xF700: if (cm) id = CM_UP; break; case 0xF701: if (cm) id = CM_ENTER; break; case 0xF704: id = CM_KEYS; break; case 0xF705: id = CM_RENAME; break; case 0xF706: id = CM_VIEW; break; case 0xF707: id = CM_EDIT; break; case 0xF708: id = CM_TEST; break; case 0xF709: id = CM_UNPACK; break; case 0xF70A: id = CM_NEWFOLDER; break; case 0xF727: id = sh ? CM_ADDFOLDER : CM_ADD; break; }
+    if (id) { if (enabled(id)) command(id); else NSBeep(); } else [super keyDown:e];
+}
+- (NSMenu*)menuForEvent:(NSEvent*)e { NSInteger r = [self rowAtPoint:[self convertPoint:[e locationInWindow] fromView:nil]]; if (r >= 0 && ![self isRowSelected:r]) [self selectRowIndexes:[NSIndexSet indexSetWithIndex:r] byExtendingSelection:NO]; else if (r < 0) [self deselectAll:nil]; return A.open && A.disk.dos ? contextMenu() : nil; }
+@end
+static const double BARH = 68, GAP = 5;
+static void layout() {
+    NSRect b = [root bounds]; double W = b.size.width, H = b.size.height, sh = 25, ph = 27, hh = 50; if (S.split <= 0) S.split = W * .55; double x = std::clamp(S.split, 260.0, std::max(260.0, W - 260)), px = x + GAP, pw = W - px, bh = H - BARH - sh;
+    [bar setFrame:NSMakeRect(0, 0, W, BARH)]; [pathV setFrame:NSMakeRect(0, BARH, x, ph)]; [tableS setFrame:NSMakeRect(0, BARH + ph, x, bh - ph)]; [headV setFrame:NSMakeRect(px, BARH, pw, hh)]; [playB setFrame:NSMakeRect(W - 82, BARH + 10, 76, 30)]; [tabs setFrame:NSMakeRect(px + 6, BARH + hh, std::min(300.0, pw - 12), 26)]; double cy = BARH + hh + 30; for (NSView* v : { (NSView*)textS, (NSView*)codeS, (NSView*)hexS, (NSView*)picV }) [v setFrame:NSMakeRect(px, cy, pw, H - sh - cy)]; [statV setFrame:NSMakeRect(0, H - sh, W, sh)]; [win invalidateCursorRectsForView:root];
+}
+@implementation Root
+- (NSRect)grip { NSRect t = [tableS frame]; return NSMakeRect(t.size.width, BARH, GAP, [self bounds].size.height - BARH - 25); }
+- (void)resetCursorRects { [self addCursorRect:[self grip] cursor:[NSCursor resizeLeftRightCursor]]; }
+- (void)mouseDown:(NSEvent*)e { drag = NSPointInRect([self convertPoint:[e locationInWindow] fromView:nil], [self grip]); }
+- (void)mouseDragged:(NSEvent*)e { if (drag) { S.split = [self convertPoint:[e locationInWindow] fromView:nil].x; layout(); [self setNeedsDisplay:YES]; } }
+- (void)drawRect:(NSRect)r { [[NSColor windowBackgroundColor] set]; NSRectFill([self bounds]); }
+- (NSDragOperation)draggingEntered:(id)i { return [i draggingSource] == table || dropped([i draggingPasteboard]).empty() ? NSDragOperationNone : NSDragOperationCopy; }
+- (NSDragOperation)draggingUpdated:(id)i { return [self draggingEntered:i]; }
+- (BOOL)performDragOperation:(id)i { auto v = dropped([i draggingPasteboard]); if (v.empty()) return NO; onDrop(v, -1, false); return YES; }
+@end
+
+// ------------------------------------------------------------ preview
+static void showPreview() {
+    int t = (int)[tabs selectedSegment]; bool pic = P.valid && P.pic.ok() && t == 0; [picV setHidden:!pic]; [hexS setHidden:!(P.valid && t == 1)]; [codeS setHidden:!(P.valid && t == 2)]; [textS setHidden:pic || (P.valid && t)]; [playB setHidden:!(P.valid && P.snd.ok())];
+    if (pic) { [picV setPic:P.pic]; return; } if (P.valid && t == 1) { [hexV setBytes:P.data]; return; } const Bytes& b = P.data; if (P.valid && t == 2) { setText(codeV, codeText(b.size() > 400000 ? Bytes(b.begin(), b.begin() + 400000) : b, 3000)); return; }
+    std::string s;
+    if (!P.valid) { if (!A.open) s = "Open a disk, or drop one here.\n\n.ST, .MSA, .DIM and .STX images all open, also inside a ZIP."; else if (!A.disk.dos) s = "This disk has no files that TOS can see. Many games load straight from sectors.\n\nBoot shows its boot code. Edit sectors in the Disk menu shows the raw data."; else s = "Select a file to see it here."; }
+    else if (P.snd.ok()) s = P.snd.info + "\n\nPress Play to hear it.";
+    else if (b.size() && isProgram(b)) { std::string h = packerHint(b); Packed k; s = programInfo(b) + "\n"; if (isCrunched(b)) { try { s += "Crunched with ST Disk Manager, " + commas(uncrunchProgram(b).size()) + " bytes when unpacked. Unpack restores it.\n"; } catch (Err& e) { s += std::string(e.what()) + "\n"; } } else if (findPacked(b, k)) s += "Packed with " + k.name + ". Unpack opens it.\n"; else if (!h.empty()) s += "Packed with " + h + (h == "UPX" ? ". Unpack opens it with UPX.\n" : ".\n"); s += "\nText found inside:\n\n"; std::string run; int n = 0; for (size_t i = 28; i <= b.size() && n < 400; i++) { uint8_t c = i < b.size() ? b[i] : 0; if (c >= 32 && c < 127) run += c; else { int l = 0; for (char q : run) l += isalpha((uint8_t)q) || q == ' '; if (run.size() >= 6 && l * 10 >= (int)run.size() * 7) { s += run + "\n"; n++; } run.clear(); } } }
+    else if (std::string k; isArchive(b, "", &k)) { s = k + "\n\n"; try { for (auto& i : openArchive(b)) s += stU(i.name) + (i.dir ? "\\" : "   " + commas(i.data.size())) + "\n"; } catch (Err& e) { s += e.what(); } }
+    else if (looksText(b)) { s = stU(plain(std::string(b.begin(), b.begin() + std::min<size_t>(b.size(), 65536)))); if (b.size() > 65536) s += "\n\n... (more in View)"; }
+    else { Packed k; if (findPacked(b, k)) s = "Packed with " + k.name + ", " + commas(k.rawSize) + " bytes when unpacked.\n\nPress Unpack to unpack it."; else { std::string h = packerHint(b); s = h.empty() ? "Data file. The Hex tab shows what is in it." : "Packed with " + h + "."; } }
+    setText(textV, s);
+}
+static void loadPreview() {
+    [playing stop]; P.valid = false; P.pic = Pic(); P.snd = Sound(); P.data.clear(); P.head.clear(); P.info.clear(); auto v = selected();
+    if (v.size() == 1) {
+        DirEnt& e = v[0]; P.e = e; P.head = stU(e.name); P.kind = e.isDir() ? K_FOLDER : kindFromName(e.name);
+        if (e.isDir()) { int n = 0; uint32_t z = 0; if (e.cluster >= 2) A.disk.walk(e.cluster, "", [&](const std::string&, const DirEnt& x) { if (!x.isDir()) { n++; z += x.size; } }); P.info = fmt("Folder with %d file(s), ", n) + commas(z) + " bytes"; }
+        else try { P.data = A.disk.read(e); P.valid = true; P.pic = loadPicture(P.data, extOf(e.name)); if (P.pic.ok()) P.kind = K_PIC; else P.snd = loadSound(P.data, extOf(e.name)); if (P.snd.ok()) P.kind = K_SOUND; P.info = commas(e.size) + " bytes   " + (P.pic.ok() ? P.pic.info : kindLabel(e.name, P.kind)); } catch (Err& x) { P.info = x.what(); }
+    } else if (v.size() > 1) { uint32_t z = 0; for (auto& e : v) z += e.size; P.head = fmt("%d items selected", (int)v.size()); P.info = commas(z) + " bytes"; P.kind = K_DATA; }
+    else if (A.open) { P.head = A.disk.dos && !A.disk.label().empty() ? stU(A.disk.label()) : A.title; P.info = fmt("%d tracks, %d side(s), %d sectors%s", A.disk.geo.tracks, A.disk.geo.sides, A.disk.geo.spt, A.disk.bootExecutable() ? ", bootable" : ""); P.kind = K_UP; }
+    showPreview(); redraw();
+}
+
+// ------------------------------------------------------------ windows for looking and editing
+static Bytes parseFind(const std::string& t) { std::string s = uSt(t); Bytes r; if (!s.empty() && s[0] == '$') { int n = 0, v = 0; for (char c : s.substr(1)) { int k = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; if (k < 0) continue; v = v << 4 | k; if (++n == 2) { r.push_back(v); n = v = 0; } } return r; } return Bytes(s.begin(), s.end()); }
+static Dlg* editing; static Fn editSave, editFind, editNext;      // the open editor, for the menu shortcuts
+static bool editor(const std::string& title, Bytes& data, bool hex, bool ro, int spt = 0, int sides = 0, const std::string* fixed = nullptr) {
+    Dlg d(title, hex ? 780 : 820, 600, true); double x = 8; NSTextField *go = nil, *find, *info = nil; HexView* hv = nil; NSTextView* tv = nil; NSScrollView* sv; std::string eol, orig; bool saved = false;
+    Fn doGo = [&] { std::string t = us([go stringValue]); if (t.empty()) return; if (t[0] == '$') t.erase(0, 1); long v = strtol(t.c_str(), nullptr, spt ? 10 : 16); [hv go:spt ? v * 512 : v]; [d.win makeFirstResponder:hv]; };
+    Fn doFind = [&] {
+        std::string t = us([find stringValue]); if (t.empty()) { [d.win makeFirstResponder:find]; return; }
+        if (hex) { Bytes f = parseFind(t); if (f.empty()) return; Bytes& b = *hv->d; bool txt = t[0] != '$'; auto eq = [&](uint8_t p, uint8_t q) { return p == q || (txt && toupper(p) == toupper(q)); }; size_t p = hv->cur + 1; auto it = p < b.size() ? std::search(b.begin() + p, b.end(), f.begin(), f.end(), eq) : b.end(); if (it == b.end()) it = std::search(b.begin(), b.end(), f.begin(), f.end(), eq); if (it == b.end()) NSBeep(); else { [hv go:it - b.begin()]; [d.win makeFirstResponder:hv]; } return; }
+        NSString *s = [tv string], *n = ns(t); NSRange r = [tv selectedRange]; NSUInteger p = r.location + r.length, L = [s length]; NSRange q = [s rangeOfString:n options:1 range:NSMakeRange(p, L - p)]; if (q.location == (NSUInteger)NSNotFound) q = [s rangeOfString:n options:1 range:NSMakeRange(0, L)]; if (q.location == (NSUInteger)NSNotFound) { NSBeep(); return; } [d.win makeFirstResponder:tv]; [tv setSelectedRange:q]; [tv scrollRangeToVisible:q];
+    };
+    if (hex) { d.label(x, 12, 62, 18, spt ? "Sector:" : "Offset $:"); go = d.edit(x + 62, 9, 74, "", doGo); d.button(x + 140, 6, 56, "Go", doGo); x += 210; }
+    d.label(x, 12, hex ? 120 : 36, 18, hex ? "Find text or $hex:" : "Find:"); x += hex ? 122 : 38; find = d.edit(x, 9, 170, "", doFind); d.button(x + 174, 6, 64, "Next", doFind);
+    auto text = [&] { return uSt(us([tv string])); }; auto dirty = [&] { return !ro && (hex ? *hv->d != data : text() != orig); };
+    auto store = [&] { if (hex) data = *hv->d; else { std::string o; for (char c : text()) if (c == '\n') o += eol; else o += c; data.assign(o.begin(), o.end()); } saved = true; d.end(1); };
+    NSButton* sb = d.button(d.W - 98, 6, 90, ro ? "Close" : spt ? "Apply" : "Save", [&] { if (ro) d.end(0); else store(); });
+    if (hex) { hv = newHex(NSMakeRect(0, 42, d.W, d.H - 66), &sv); hv->ro = ro; [hv setBytes:data]; info = d.label(8, d.H - 20, d.W - 16, 17, "", true); hv->moved = new Fn([&] { long p = hv->cur; std::string s = fmt("Offset $%lX (%ld)", p, p); if (spt) { long n = p / 512; s += fmt("     Sector %ld: track %ld, side %ld, sector %ld", n, n / (spt * sides), n / spt % sides, n % spt + 1); } [info setStringValue:ns(s)]; }); (*hv->moved)(); }
+    else { tv = newText(NSMakeRect(0, 42, d.W, d.H - 42), &sv, !ro, false); std::string s(data.begin(), data.end()); eol = s.find("\r\n") != std::string::npos ? "\r\n" : s.find('\n') != std::string::npos ? "\n" : s.find('\r') != std::string::npos ? "\r" : "\r\n"; if (fixed) setText(tv, *fixed); else { std::string o; for (size_t i = 0; i < s.size(); i++) { if (s[i] == '\r') { o += '\n'; if (i + 1 < s.size() && s[i + 1] == '\n') i++; } else o += s[i]; } setText(tv, stU(o)); } orig = text(); }
+    [d.v addSubview:sv]; d.v->onLayout = new Fn([&] { NSRect b = [d.v bounds]; double W = b.size.width, H = b.size.height; [sv setFrame:NSMakeRect(0, 42, W, H - 42 - (hex ? 24 : 0))]; [sb setFrame:NSMakeRect(W - 98, 6, 90, 30)]; if (info) [info setFrame:NSMakeRect(8, H - 20, W - 16, 17)]; }); (*d.v->onLayout)();
+    auto close = [&] { if (dirty()) { int a = alertBox("Keep your changes?", { "Keep", "Cancel", "Don't Keep" }); if (a == 1) return; if (a == 0) { store(); return; } } d.end(0); }; d.f->onClose = new Fn(close); if (tv) [tv setDelegate:(id)d.f]; d.button(-200, -200, 10, "", close, "\033"); 
+    editing = &d; editSave = [&] { if (!ro) store(); }; editFind = [&] { [d.win makeFirstResponder:find]; [find selectText:nil]; }; editNext = doFind; NSView* first = hex ? (NSView*)hv : (NSView*)tv; d.run(first); editing = nullptr; if (hv) hv->moved = nullptr; d.v->onLayout = nullptr; return saved;
+}
+static void pictureWin(const std::string& t, const Pic& p) { double pw = p.w * p.ax, ph = p.h * p.ay; int s = std::max(1, (int)std::min(1000 / pw, 700 / ph)); Dlg d(t, std::min(1000.0, pw * s), std::min(700.0, ph * s), true); PicView* v = [[PicView alloc] initWithFrame:NSMakeRect(0, 0, d.W, d.H)]; v->whole = true; [v setPic:p]; [v setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable]; v->onClick = new Fn([&] { d.end(0); }); [d.v addSubview:v]; d.run(v); v->onClick = nullptr; }
+static bool report(const std::string& title, const std::string& text, const char* extra = nullptr) { Dlg d(title, 520, 340); NSScrollView* s; NSTextView* t = newText(NSMakeRect(12, 12, 496, 276), &s, false, true); [d.v addSubview:s]; setText(t, text); [t setFont:ui(13)]; if (extra) d.button(12, d.H - 42, 100, extra, [&] { d.end(2); }); d.ok("Close"); return d.run() == 2; }
+static bool inputDlg(const std::string& title, const std::string& prompt, std::string& text) { Dlg d(title, 360, 126); d.label(16, 14, 330, 18, prompt); NSTextField* e = d.edit(16, 38, 328, text); d.ok(); d.cancel(); if (d.run(e) != 1) return false; text = us([e stringValue]); return true; }
+
+// ------------------------------------------------------------ open and save
+static bool doSave(bool as);
+static bool okToLose() { if (!A.open || !A.dirty) return true; int r = alertBox("Save the changes to " + A.title + "?\n\nYour changes will be lost if you don't save them.", { "Save", "Cancel", "Don't Save" }); return r == 2 || (r == 0 && doSave(false)); }
+static void setDisk(Disk d, const std::string& path, const std::string& title, bool dirty) { A.disk = std::move(d); A.open = true; A.dirty = dirty; A.path = path; A.title = title; A.backed = false; A.cwd.clear(); undoS.clear(); redoS.clear(); sortCol = -1; sortDown = false; statMsg = A.disk.note; refresh(); [win makeFirstResponder:table]; }
+static void recentMenu() { NSArray* a = [recentM itemArray]; for (int i = (int)[a count] - 1; i >= 0; i--) [recentM removeItem:[a objectAtIndex:i]]; int k = 0; for (auto& r : S.recent) { NSMenuItem* m = [[[NSMenuItem alloc] initWithTitle:ns(baseName(r)) action:@selector(cmd:) keyEquivalent:@""] autorelease]; [m setTarget:ctl]; [m setTag:CM_RECENT0 + k++]; [recentM addItem:m]; } if (!k) [recentM addItem:[[[NSMenuItem alloc] initWithTitle:@"(none)" action:nullptr keyEquivalent:@""] autorelease]]; }
+static void addRecent(const std::string& p) { auto& r = S.recent; r.erase(std::remove(r.begin(), r.end(), p), r.end()); r.insert(r.begin(), p); if (r.size() > 9) r.resize(9); saveSettings(); recentMenu(); }
+static int pick(const std::vector<std::string>& v) { Dlg d("Choose a disk", 420, 122); d.label(16, 14, 390, 18, "This archive holds more than one disk image:"); NSPopUpButton* c = d.combo(14, 38, 392, v, 0); d.ok("Open"); d.cancel(); return d.run() == 1 ? (int)[c indexOfSelectedItem] : -1; }
+static void openPath(const std::string& p) {
+    try {
+        Bytes f = readFile(p); std::string x = extOf(p), kind, title = baseName(p); Disk d;
+        if (isArchive(f, x, &kind) || x == "GZ") {
+            std::vector<ArcItem> all, im; if (x == "GZ") { Packed k; if (!findPacked(f, k)) throw Err("This GZ file could not be unpacked."); all.push_back({ uSt(title.substr(0, title.size() - 3)), unpack(f, k) }); } else all = openArchive(f); for (auto& i : all) if (!i.dir && i.name.find("__MACOSX") == std::string::npos && looksLikeImage(i.data, extOf(i.name))) im.push_back(i);
+            if (im.empty()) throw Err("There is no ST or MSA disk image in this archive.\n\nTo put its files on a disk, open or create the disk first and use Add."); int n = 0; if (im.size() > 1) { std::vector<std::string> v; for (auto& i : im) v.push_back(stU(i.name)); n = pick(v); if (n < 0) return; }
+            if (!okToLose()) return; d.load(im[n].data, extOf(im[n].name)); std::string nm = im[n].name; size_t s = nm.rfind('\\'); if (s != std::string::npos) nm = nm.substr(s + 1); if (d.note.empty()) d.note = "Opened from " + title + ". Use Save to keep it as a disk image."; A.msa = extOf(nm) == "MSA"; setDisk(std::move(d), "", stU(nm), false); return;
+        }
+        if (!okToLose()) return; d.load(f, x); bool native = x == "ST" || x == "MSA"; A.msa = f[0] == 0x0E && f[1] == 0x0F; setDisk(std::move(d), native ? p : "", title, false); addRecent(p);
+    } catch (Err& e) { errorBox(e.what()); }
+}
+static bool doSave(bool as) {
+    if (!A.open) return false; std::string p = A.path; bool msa = A.msa;
+    if (as || p.empty()) {
+        std::string n = baseName(p.empty() ? A.title : p); size_t dot = n.rfind('.'); if (dot != std::string::npos && dot) n.resize(dot);
+        Dlg d("Save disk image", 380, 130); d.label(16, 16, 60, 18, "Format:"); NSPopUpButton* c = d.combo(78, 11, 286, { "ST - plain disk image", "MSA - packed, smaller" }, msa); d.label(16, 46, 350, 34, "ST works everywhere. MSA is packed, and Hatari, STEEM and most Atari tools open it.", true); d.ok("Next"); d.cancel(); if (d.run() != 1) return false; msa = [c indexOfSelectedItem] == 1;
+        p = saveFile("Save disk image", n + (msa ? ".msa" : ".st"), msa ? "msa" : "st"); if (p.empty()) return false; std::string x = extOf(p); if (x != "ST" && x != "MSA") p += msa ? ".msa" : ".st"; msa = extOf(p) == "MSA";
+    }
+    try { Bytes b = msa ? A.disk.saveMSA() : A.disk.saveST(); if (S.bak && !A.backed && p == A.path && exists(p) && !exists(p + ".bak")) writeFile(p + ".bak", readFile(p)); writeFile(p, b); A.backed = true; A.path = p; A.msa = msa; A.title = baseName(p); A.dirty = false; for (auto& s : undoS) s.dirty = true; for (auto& s : redoS) s.dirty = true; addRecent(p); updateState(); status("Saved " + A.title + ", " + commas(b.size()) + " bytes"); return true; } catch (Err& e) { errorBox(e.what()); return false; }
+}
+static void batchConvert(bool msa) {
+    std::vector<std::string> f; if (!openFiles(msa ? "Choose disk images to convert to MSA" : "Choose disk images to convert to ST", f, true, false)) return; std::string rep; int ok = 0;
+    for (auto& p : f) try {
+        Bytes b = readFile(p); std::vector<ArcItem> v; if (isArchive(b, "")) { for (auto& i : openArchive(b)) if (!i.dir && looksLikeImage(i.data, extOf(i.name))) v.push_back(i); if (v.empty()) throw Err("no disk image inside"); } else v.push_back({ "", b });
+        for (auto& i : v) { Disk d; d.load(i.data, i.name.empty() ? extOf(p) : extOf(i.name)); std::string n = i.name.empty() ? baseName(p) : stU(i.name); size_t k = n.rfind('\\'); if (k != std::string::npos) n = n.substr(k + 1); k = n.rfind('.'); if (k != std::string::npos) n.resize(k); std::string x = msa ? ".msa" : ".st", o = dirName(p) + "/" + n + x; for (int q = 2; exists(o); q++) o = dirName(p) + "/" + n + fmt(" (%d)", q) + x; writeFile(o, msa ? d.saveMSA() : d.saveST()); rep += baseName(p) + "  ->  " + baseName(o) + (d.note.empty() ? "" : "\n      " + d.note) + "\n"; ok++; }
+    } catch (Err& e) { rep += baseName(p) + "  -  not converted: " + e.what() + "\n"; }
+    report(fmt("%d disk image(s) written", ok), rep + "\nNew files are next to the originals. Nothing was overwritten.");
+}
+
+// ------------------------------------------------------------ crunching and adding
+static bool isPrgName(const std::string& n) { std::string x = extOf(n); return x == "PRG" || x == "TOS" || x == "TTP" || x == "APP" || x == "GTP"; }
+static bool findUpx() { if (exists(S.upx)) return true; if (alertBox("UPX was not found.\n\nIf you use Homebrew, type \"brew install upx\" in Terminal. If you already have UPX, choose it now.", { "Choose...", "Cancel" }) != 0) return false; std::vector<std::string> f; if (!openFiles("Choose the upx program", f, false, false)) return false; S.upx = f[0]; saveSettings(); return true; }
+static Bytes upx(const Bytes& b, bool pack) { std::string f = tempDir("upx") + "/WORK.PRG", log; writeFile(f, b); int c = pack ? runTool({ S.upx, "--best", f }, &log) : runTool({ S.upx, "-d", f }, &log); Bytes r = readFile(f); if (c || r == b) { size_t p = log.find("WORK.PRG: "); std::string why = p == std::string::npos ? "" : log.substr(p + 10, log.find_first_of("\r\n", p) - p - 10); throw Err("UPX could not do this" + (why.empty() ? std::string(".") : ": " + why)); } return r; }
+struct Adder { int policy = 0, added = 0, renamed = 0, skipped = 0; bool stop = false; std::string last; int pack = -1, crunched = 0, failed = 0; long long saved = 0; std::string why; };
+static bool packDlg(const std::string& t) { Dlg d("Crunch programs?", 430, 262); d.label(16, 14, 398, 36, t); auto r = d.radios(18, 58, 390, 24, { "Add them as they are", "Crunch with the built-in packer", "Crunch with UPX (needs the upx program)" }, S.pack); d.label(18, 136, 396, 44, "Crunched programs take less room and unpack themselves in memory when they start. Only PRG, TOS, TTP, APP and GTP files are crunched.", true); NSButton* c = d.check(18, 188, 390, "Always do this without asking", !S.packAsk); d.ok(); d.cancel(); if (d.run() != 1) return false; S.pack = radioSel(r); S.packAsk = [c state] != 1; saveSettings(); return true; }
+static bool maybeCrunch(Adder& a, const std::string& n, const Bytes& b, Bytes& out) {      // false: the user cancelled
+    out = b; std::string why; if (!isPrgName(n) || b.size() < 28 || be16(&b[0]) != 0x601A) return true; bool can = canCrunch(b, why); if (!can && why == "already crunched") return true;
+    if (a.pack < 0) { if (S.packAsk && !packDlg("You are adding " + stU(n) + ". How should it and any other programs in this batch be added?")) return false; a.pack = S.pack; if (a.pack == 2 && !findUpx()) return false; } if (!a.pack) return true;
+    try { if (!can) throw Err(why); Bytes r = a.pack == 2 ? upx(b, true) : crunchProgram(b); if (r.size() < b.size()) { a.crunched++; a.saved += b.size() - r.size(); out.swap(r); } else throw Err("it does not get any smaller"); } catch (Err& e) { a.failed++; a.why += stU(n) + ": " + e.what() + "\n"; } return true;
+}
+static int conflict(const std::string& n, bool& all) { Dlg d("File already on the disk", 470, 118); d.label(16, 14, 440, 18, n + " is already in this folder."); NSButton* c = d.check(16, 42, 300, "Do the same for the rest", false); double x = 10; for (auto& p : { std::pair<const char*, int>{ "Skip", 3 }, { "Keep Both", 2 }, { "Cancel", 0 }, { "Replace", 1 } }) { int k = p.second; d.button(x, d.H - 42, 108, p.first, [&d, k] { d.end(k); }, k == 1 ? "\r" : k ? "" : "\033"); x += 113; } int r = d.run(); all = [c state] == 1; return r; }
+static std::string stName(const std::string& u, bool& changed) { std::string s = uSt(u), c = cleanName(s); changed = c != upper(s); return c; }
+static void addData(Adder& a, unsigned dir, const std::string& name, const Bytes& raw, uint16_t d, uint16_t t) {
+    if (a.stop) return; bool ch; std::string n = stName(name, ch); DirEnt e;
+    if (A.disk.find(dir, n, e)) { if (ch || e.isDir()) n = uniqueName(A.disk, dir, n); else { int p = a.policy; if (!p) { bool all; p = conflict(stU(n), all); if (!p) { a.stop = true; return; } if (all) a.policy = p; } if (p == 3) { a.skipped++; return; } if (p == 2) n = uniqueName(A.disk, dir, n); } }
+    Bytes b; if (!maybeCrunch(a, n, raw, b)) { a.stop = true; return; } A.disk.write(dir, n, b, d, t); a.added++; a.renamed += ch; a.last = n;
+}
+static unsigned addDir(Adder& a, unsigned dir, const std::string& name) { bool ch; std::string n = stName(name, ch); DirEnt e; uint16_t d, t; nowSt(d, t); if (A.disk.find(dir, n, e)) { if (e.isDir() && !ch) { a.last = n; return e.cluster; } n = uniqueName(A.disk, dir, n); } a.renamed += ch; a.last = n; return A.disk.mkdir(dir, n, d, t); }
+static bool macJunk(const std::string& n) { return n == ".DS_Store" || n == ".localized" || n == "Icon\r" || n.rfind("._", 0) == 0; }
+static void addPath(Adder& a, unsigned dir, const std::string& p, int depth = 0) {
+    if (a.stop || macJunk(baseName(p))) return; struct stat s; if (stat(p.c_str(), &s)) throw Err("Could not open " + baseName(p) + ".");
+    if (S_ISDIR(s.st_mode)) { if (depth > 12) throw Err("The folders are nested too deeply."); unsigned c = addDir(a, dir, baseName(p)); std::string me = a.last; DIR* h = opendir(p.c_str()); if (!h) throw Err("Could not read the folder " + baseName(p) + "."); std::vector<std::string> v; while (dirent* e = readdir(h)) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) v.push_back(e->d_name); closedir(h); std::sort(v.begin(), v.end()); for (auto& n : v) addPath(a, c, p + "/" + n, depth + 1); a.last = me; return; }
+    if ((uint64_t)s.st_size > (uint64_t)A.disk.totalBytes() * 4) throw Err(baseName(p) + " is much bigger than the whole disk."); uint16_t d, t; toDos(s.st_mtime, d, t); addData(a, dir, baseName(p), readFile(p), d, t);
+}
+static void addArc(Adder& a, unsigned dir, const std::vector<ArcItem>& v) {
+    uint16_t d, t; nowSt(d, t); std::map<std::string, unsigned> dirs; std::string top;
+    for (auto& i : v) { if (i.name.rfind("__MACOSX", 0) == 0) continue; unsigned c = dir; std::string rest = i.name, so; size_t p; while ((p = rest.find('\\')) != std::string::npos || (i.dir && !rest.empty())) { std::string part = p == std::string::npos ? rest : rest.substr(0, p); rest = p == std::string::npos ? "" : rest.substr(p + 1); so += part + "\\"; auto k = dirs.find(so); if (k == dirs.end()) { k = dirs.emplace(so, addDir(a, c, stU(part))).first; if (c == dir) top = a.last; } c = k->second; } if (!i.dir && !macJunk(rest)) { addData(a, c, stU(rest), i.data, i.date ? i.date : d, i.date ? i.time : t); if (c == dir) top = a.last; } if (a.stop) break; } a.last = top;
+}
+static void finishAdd(Adder& a) { refresh(a.last); std::string s = fmt("Added %d file(s)", a.added); if (a.renamed) s += fmt(". %d name(s) were changed to fit 8.3", a.renamed); if (a.skipped) s += fmt(". %d skipped", a.skipped); if (a.crunched) s += fmt(". Crunched %d, saving ", a.crunched) + commas((unsigned long)a.saved) + " bytes"; status(s); if (a.failed) report("Added without crunching", "These were added as they are:\n\n" + a.why); }
+static void addPaths(const std::vector<std::string>& v, unsigned dir) {
+    if (!needDos()) return; Adder a; bool arc = false; std::vector<ArcItem> items;
+    if (v.size() == 1 && !isDirP(v[0])) try { Bytes b = readFile(v[0]); std::string k; if (isArchive(b, "", &k)) { int r = alertBox(baseName(v[0]) + " is a " + k + ".\n\nUnpack its files onto the disk, or copy the archive itself?", { "Unpack", "Cancel", "Copy Archive" }); if (r == 1) return; if (r == 0) { items = openArchive(b); arc = true; } } } catch (Err& e) { errorBox(e.what()); return; }
+    if (change("adding files", [&] { if (arc) addArc(a, dir, items); else for (auto& p : v) addPath(a, dir, p); })) finishAdd(a);
+}
+
+// ------------------------------------------------------------ getting files out
+static std::string macName(const std::string& n) { std::string s = stU(n); for (char& c : s) if ((unsigned char)c < 32 || c == '/' || c == ':') c = '_'; return s; }
+struct Out { int files = 0, policy = 0; std::string errs; bool stop = false; };
+static void extractOne(Out& o, const DirEnt& e, const std::string& dir, bool prompt, int depth = 0) {
+    if (o.stop || depth > 16) return; std::string p = dir + "/" + macName(e.name); if (e.isDir()) { mkdir(p.c_str(), 0755); if (e.cluster >= 2) for (auto& x : A.disk.list(e.cluster)) extractOne(o, x, p, prompt, depth + 1); return; }
+    if (prompt && exists(p) && o.policy != 1) { int r = alertBox(baseName(p) + " already exists in that folder.\n\nReplace it, and any others like it?", { "Replace", "Cancel", "Skip" }); if (r == 1) { o.stop = true; return; } if (r == 2) return; o.policy = 1; }
+    try { writeFile(p, A.disk.read(e)); o.files++; if (e.date) { struct tm x{}; x.tm_year = 80 + (e.date >> 9); x.tm_mon = (e.date >> 5 & 15) - 1; x.tm_mday = e.date & 31; x.tm_hour = e.time >> 11; x.tm_min = e.time >> 5 & 63; x.tm_sec = (e.time & 31) * 2; x.tm_isdst = -1; time_t t = mktime(&x); if (t > 0) { struct timeval tv[2] = { { t, 0 }, { t, 0 } }; utimes(p.c_str(), tv); } } } catch (Err& x) { o.errs += std::string(x.what()) + "\n"; }
+}
+static void extract(const std::vector<DirEnt>& v, const char* title) { if (v.empty()) { status("Select some files first."); return; } std::vector<std::string> d; if (!openFiles(title, d, false, true, false)) return; Out o; for (auto& e : v) extractOne(o, e, d[0], true); status(fmt("Extracted %d file(s) to ", o.files) + d[0]); if (!o.errs.empty()) report("Some files could not be read", o.errs); }
+static bool toBoard(NSPasteboard* pb) { auto v = selected(); if (v.empty()) return false; std::string d = tempDir("copy"); Out o; std::vector<std::string> f; for (auto& e : v) { extractOne(o, e, d, false); f.push_back(d + "/" + macName(e.name)); } if (!o.errs.empty()) { errorBox(o.errs); return false; } put(pb, f); return true; }
+static void onDrop(std::vector<std::string> v, int row, bool own) {
+    if (v.empty()) return; unsigned dir = curDir(); bool folder = false; if (row >= 0 && A.open) { int k = row - upRow(); if (k < 0) { dir = A.cwd.size() > 1 ? A.cwd[A.cwd.size() - 2].cluster : 0; folder = true; } else if (k < (int)A.items.size() && A.items[k].isDir()) { dir = A.items[k].cluster; folder = true; } }
+    if (own) { if (!folder) return; auto s = selected(); if (change("moving files", [&] { for (auto& e : s) if (!(e.isDir() && e.cluster == dir)) A.disk.move(e, dir); })) { refresh(); status("Moved."); } return; }
+    std::string x = extOf(v[0]); bool image = v.size() == 1 && (x == "ST" || x == "MSA" || x == "STX" || x == "DIM"); if (v.size() == 1 && (x == "ZIP" || x == "LZH" || x == "LHA" || x == "GZ")) { if (!A.open) image = true; else try { Bytes b = readFile(v[0]); if (isArchive(b, "")) for (auto& i : openArchive(b)) { std::string e = extOf(i.name); if (e == "ST" || e == "MSA" || e == "STX") image = true; } } catch (Err&) {} }
+    if (image) openPath(v[0]); else if (!A.open) { status("Open or create a disk first, then drop files on it."); NSBeep(); } else addPaths(v, dir);
+}
+
+// ------------------------------------------------------------ picture converter
+struct Raw { int w = 0, h = 0; std::vector<uint32_t> px; };
+static bool fromPic(const Pic& p, Raw& r) { if (!p.ok()) return false; r.w = p.w; r.h = p.h * p.ay; r.px.resize((size_t)r.w * r.h); for (int y = 0; y < r.h; y++) memcpy(&r.px[(size_t)y * r.w], &p.rgb[(size_t)(y / p.ay) * p.w], p.w * 4); return true; }
+static bool decodePicture(const Bytes& b, const std::string& ext, Raw& r) {
+    if (fromPic(loadPicture(b, ext), r)) return true; NSData* d = [NSData dataWithBytes:b.data() length:b.size()];
+#ifdef GNUSTEP
+    NSBitmapImageRep* i = [NSBitmapImageRep imageRepWithData:d]; if (!i || [i bitsPerSample] != 8 || [i isPlanar]) return false; r.w = [i pixelsWide]; r.h = [i pixelsHigh]; r.px.resize((size_t)r.w * r.h); int sp = [i bitsPerPixel] / 8; for (int y = 0; y < r.h; y++) for (int x = 0; x < r.w; x++) { unsigned char* p = [i bitmapData] + y * [i bytesPerRow] + x * sp; r.px[(size_t)y * r.w + x] = sp >= 3 ? p[0] << 16 | p[1] << 8 | p[2] : p[0] * 0x10101; } return true;
+#else
+    CGImageSourceRef s = CGImageSourceCreateWithData((CFDataRef)d, nullptr); if (!s) return false;
+    NSDictionary* o = [NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithBool:YES], (NSString*)kCGImageSourceCreateThumbnailFromImageAlways, [NSNumber numberWithBool:YES], (NSString*)kCGImageSourceCreateThumbnailWithTransform, [NSNumber numberWithInt:2400], (NSString*)kCGImageSourceThumbnailMaxPixelSize, nil];
+    CGImageRef im = CGImageSourceCreateThumbnailAtIndex(s, 0, (CFDictionaryRef)o); CFRelease(s); if (!im) return false; r.w = (int)CGImageGetWidth(im); r.h = (int)CGImageGetHeight(im); r.px.assign((size_t)r.w * r.h, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); CGContextRef c = CGBitmapContextCreate(r.px.data(), r.w, r.h, 8, (size_t)r.w * 4, cs, 6 | 2 << 12 /* no alpha, first, little-endian words: 0x00RRGGBB */); if (c) { CGContextSetRGBFillColor(c, 1, 1, 1, 1); CGContextFillRect(c, NSMakeRect(0, 0, r.w, r.h)); CGContextDrawImage(c, NSMakeRect(0, 0, r.w, r.h), im); CGContextRelease(c); } CGColorSpaceRelease(cs); CGImageRelease(im); for (auto& v : r.px) v &= 0xFFFFFF; return c != nullptr;
+#endif
+}
+static bool clipPicture(Raw& r) { NSPasteboard* pb = [NSPasteboard generalPasteboard]; for (NSString* t : { @"public.png", @"public.tiff", @"NSTIFFPboardType", @"public.jpeg" }) { NSData* d = [pb dataForType:t]; if (d && [d length]) { const uint8_t* p = (const uint8_t*)[d bytes]; if (decodePicture(Bytes(p, p + [d length]), "", r)) return true; } } return false; }
+static std::vector<uint32_t> cropScale(const Raw& s, double cx, double cy, double cw, double ch, int W, int H, double dx, double dy, double dw, double dh) {     // averages when shrinking, blends when enlarging
+    std::vector<uint32_t> o((size_t)W * H); double kx = cw / dw, ky = ch / dh; bool sharp = kx <= .5 && s.w <= 320;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        double mx = x + .5 - dx, my = y + .5 - dy; if (mx < 0 || my < 0 || mx >= dw || my >= dh) continue; double u = cx + mx * kx, v = cy + my * ky, rx = std::max(kx, sharp ? 1e-3 : 1.) / 2, ry = std::max(ky, sharp ? 1e-3 : 1.) / 2, u0 = u - rx, u1 = u + rx, v0 = v - ry, v1 = v + ry, t[3] = {}, n = 0;
+        for (int j = (int)std::floor(v0); j < v1; j++) { double fy = std::min(v1, j + 1.) - std::max(v0, (double)j); if (fy <= 0) continue; int q = std::clamp(j, 0, s.h - 1); for (int i = (int)std::floor(u0); i < u1; i++) { double f = fy * (std::min(u1, i + 1.) - std::max(u0, (double)i)); if (f <= 0) continue; uint32_t c = s.px[(size_t)q * s.w + std::clamp(i, 0, s.w - 1)]; t[0] += (c >> 16 & 255) * f; t[1] += (c >> 8 & 255) * f; t[2] += (c & 255) * f; n += f; } }
+        if (n > 0) o[(size_t)y * W + x] = (uint32_t)(t[0] / n + .5) << 16 | (uint32_t)(t[1] / n + .5) << 8 | (uint32_t)(t[2] / n + .5);
+    }
+    return o;
+}
+@interface Crop : NSView { @public Raw* src; Pic* small; NSRect crop; NSPoint a; Fn* changed; bool drag; } @end
+@implementation Crop
+- (id)initWithFrame:(NSRect)r { self = [super initWithFrame:r]; src = new Raw; small = new Pic; crop = NSMakeRect(0, 0, 1, 1); changed = nullptr; drag = false; return self; }
+- (BOOL)isFlipped { return YES; }
+- (NSRect)pict { NSRect b = [self bounds]; double s = std::min(b.size.width / src->w, b.size.height / src->h); return NSMakeRect((b.size.width - src->w * s) / 2, (b.size.height - src->h * s) / 2, src->w * s, src->h * s); }
+- (void)resetCursorRects { [self addCursorRect:[self bounds] cursor:[NSCursor crosshairCursor]]; }
+- (NSPoint)at:(NSEvent*)e { NSPoint p = [self convertPoint:[e locationInWindow] fromView:nil]; NSRect q = [self pict]; return NSMakePoint(std::clamp((p.x - q.origin.x) / q.size.width, (CGFloat)0, (CGFloat)1), std::clamp((p.y - q.origin.y) / q.size.height, (CGFloat)0, (CGFloat)1)); }
+- (void)mouseDown:(NSEvent*)e { if (!src->w) return; if ([e clickCount] > 1) { drag = false; crop = NSMakeRect(0, 0, 1, 1); [self setNeedsDisplay:YES]; (*changed)(); return; } drag = true; a = [self at:e]; }
+- (void)mouseDragged:(NSEvent*)e { if (!drag) return; NSPoint b = [self at:e]; double w = std::fabs(a.x - b.x), h = std::fabs(a.y - b.y); if (w > .02 && h > .02) { crop = NSMakeRect(std::min(a.x, b.x), std::min(a.y, b.y), w, h); [self setNeedsDisplay:YES]; } }
+- (void)mouseUp:(NSEvent*)e { if (drag) { drag = false; (*changed)(); } }
+- (void)drawRect:(NSRect)r {
+    NSRect b = [self bounds]; if (!src->w) { [rgb(0x181A1E) set]; NSRectFill(b); [@"Load or paste a picture" drawInRect:NSMakeRect(0, b.size.height / 2 - 9, b.size.width, 18) withAttributes:attrs(ui(13), rgb(0xAAB2BA), 1)]; return; }
+    drawPic(*small, b, [self window], false); if (crop.size.width >= 1 && crop.size.height >= 1) return; NSRect q = [self pict]; double x = q.origin.x + crop.origin.x * q.size.width, y = q.origin.y + crop.origin.y * q.size.height, w = crop.size.width * q.size.width, h = crop.size.height * q.size.height;
+    [rgb(0, .55) set]; NSBezierPath* p = [NSBezierPath bezierPath]; [p appendBezierPathWithRect:NSMakeRect(q.origin.x, q.origin.y, q.size.width, y - q.origin.y)]; [p appendBezierPathWithRect:NSMakeRect(q.origin.x, y + h, q.size.width, q.origin.y + q.size.height - y - h)]; [p appendBezierPathWithRect:NSMakeRect(q.origin.x, y, x - q.origin.x, h)]; [p appendBezierPathWithRect:NSMakeRect(x + w, y, q.origin.x + q.size.width - x - w, h)]; [p fill]; [rgb(0xFFD23F) set]; p = [NSBezierPath bezierPath]; [p appendBezierPathWithRect:NSMakeRect(x, y, w, h)]; [p setLineWidth:1.5]; [p stroke];
+}
+@end
+static bool pictureDlg(bool clip, std::string& name, Bytes& data) {
+    static int lres, lfit, ldit = 1, lfmt; static bool lste; Dlg d("Picture to ST screen", 700, 452); d.label(14, 10, 340, 16, "Your picture (drag a box to crop, double-click for all of it)", true); d.label(358, 10, 200, 16, "On the ST", true); Crop* c = [[Crop alloc] initWithFrame:NSMakeRect(14, 30, 328, 206)]; PicView* o = [[PicView alloc] initWithFrame:NSMakeRect(358, 30, 328, 206)]; [d.v addSubview:c]; [d.v addSubview:o];
+    NSPopUpButton *res, *fit, *dit, *form; NSButton *ste, *okb; NSSlider *br, *co; NSTextField *nm, *ex; StPic st; auto ext = [&] { int f = (int)[form indexOfSelectedItem], r = (int)[res indexOfSelectedItem]; return f == 2 ? std::string("NEO") : (f ? "PC" : "PI") + std::to_string(r + 1); };
+    Fn conv = [&] {
+        [ste setEnabled:[res indexOfSelectedItem] != 2]; [ex setStringValue:ns("." + ext())]; [okb setEnabled:c->src->w > 0]; if (!c->src->w) return; ConvertOpts q; q.res = (int)[res indexOfSelectedItem]; q.dither = (int)[dit indexOfSelectedItem]; q.ste = [ste state] == 1; q.bright = (int)[br doubleValue] - 50; q.contrast = (int)[co doubleValue] - 50;
+        int w = q.res ? 640 : 320, h = q.res == 2 ? 400 : 200, f = (int)[fit indexOfSelectedItem]; double iw = c->src->w, ih = c->src->h, cx = c->crop.origin.x * iw, cy = c->crop.origin.y * ih, cw = std::max(1., c->crop.size.width * iw), ch = std::max(1., c->crop.size.height * ih), x = 0, y = 0, dw = 320, dh = 200;
+        if (f == 0) { double s = std::min(320 / cw, 200 / ch); dw = cw * s; dh = ch * s; x = (320 - dw) / 2; y = (200 - dh) / 2; } if (f == 1) { double s = std::max(320 / cw, 200 / ch), vw = 320 / s, vh = 200 / s; cx += (cw - vw) / 2; cy += (ch - vh) / 2; cw = vw; ch = vh; } double kx = w / 320., ky = h / 200.;
+        st = convertToSt(cropScale(*c->src, cx, cy, cw, ch, w, h, x * kx, y * ky, dw * kx, dh * ky), q); [o setPic:renderSt(st.screen.data(), st.pal, q.res, "")];
+    };
+    auto take = [&](const Raw& r) { *c->src = r; c->small->w = r.w; c->small->h = r.h; c->small->rgb = r.px; c->crop = NSMakeRect(0, 0, 1, 1); [c setNeedsDisplay:YES]; conv(); }; Fn cc = conv; c->changed = new Fn(conv);
+    auto load = [&](const std::string& f) { try { Raw r; if (!decodePicture(readFile(f), extOf(f), r)) throw Err("This picture could not be read.\n\nPNG, JPG, HEIC, BMP, GIF, TIFF and Atari ST pictures work."); std::string n = cleanName(uSt(baseName(f))); [nm setStringValue:ns(stU(n.substr(0, n.find('.'))))]; take(r); } catch (Err& e) { errorBox(e.what()); } };
+    d.label(14, 252, 60, 18, "Screen:"); res = d.combo(76, 247, 266, { "Low: 320 x 200, 16 colours", "Medium: 640 x 200, 4 colours", "High: 640 x 400, mono" }, lres, conv); d.label(14, 282, 60, 18, "Fit:"); fit = d.combo(76, 277, 266, { "Fit all of it", "Fill the screen", "Stretch" }, lfit, conv); d.label(14, 312, 60, 18, "Dither:"); dit = d.combo(76, 307, 266, { "None", "Smooth (Floyd-Steinberg)", "Pattern" }, ldit, conv); ste = d.check(78, 340, 260, "STE palette (4096 colours)", lste, conv);
+    d.label(358, 252, 76, 18, "Brightness:"); br = d.slider(438, 250, 248, conv); d.label(358, 282, 76, 18, "Contrast:"); co = d.slider(438, 280, 248, conv); d.label(358, 312, 76, 18, "Save as:"); form = d.combo(436, 307, 180, { "Degas", "Degas packed", "NEOchrome" }, lfmt, conv); d.label(358, 344, 76, 18, "Name:"); nm = d.edit(438, 341, 110, "PICTURE"); ex = d.label(552, 344, 60, 18, "");
+    d.button(10, d.H - 42, 120, "Load picture...", [&] { std::vector<std::string> f; if (openFiles("Choose a picture", f, false, false)) load(f[0]); }); d.button(132, d.H - 42, 80, "Paste", [&] { Raw r; if (clipPicture(r)) take(r); else errorBox("There is no picture on the clipboard."); });
+    okb = d.ok("Put on Disk", [&] { std::string n = upper(uSt(us([nm stringValue]))) + "." + ext(); if (!validName(n)) { errorBox("Type a name of 1 to 8 letters or numbers."); return; } int f = (int)[form indexOfSelectedItem]; data = f == 2 ? saveNeo(st) : f ? saveDegasPacked(st) : saveDegas(st); name = n; lres = (int)[res indexOfSelectedItem]; lfit = (int)[fit indexOfSelectedItem]; ldit = (int)[dit indexOfSelectedItem]; lfmt = f; lste = [ste state] == 1; d.end(1); }); d.cancel();
+    if (clip) { Raw r; if (clipPicture(r)) take(r); } conv(); int r = d.run(); c->changed = new Fn([] {}); return r == 1;
+}
+
+// ------------------------------------------------------------ boot sector
+struct Col { const char* n; int c; }; static const Col COLS[] = { { "White", 0x777 }, { "Black", 0x000 }, { "Red", 0x700 }, { "Green", 0x070 }, { "Blue", 0x007 }, { "Dark blue", 0x003 }, { "Yellow", 0x770 }, { "Orange", 0x740 }, { "Cyan", 0x077 }, { "Magenta", 0x707 }, { "Grey", 0x444 }, { "Dark green", 0x030 } };
+static bool bootMsg(Disk& disk) {
+    Dlg d("Boot message", 460, 372); d.label(16, 12, 430, 34, "Text shown when the ST starts from this disk (40 characters a line in low resolution):"); NSScrollView* sv; NSTextView* t = newText(NSMakeRect(16, 50, 428, 150), &sv, true, true); [sv setBorderType:(NSBorderType)1]; [d.v addSubview:sv]; [t setDelegate:(id)d.f]; NSTextField* room = d.label(16, 206, 428, 18, "", true); NSButton *clr, *wait, *col, *okb; NSPopUpButton *fg, *bg; std::vector<std::string> names; for (auto& c : COLS) names.push_back(c.n);
+    auto apply = [&](Disk& x) { bool k = [col state] == 1; x.setBootMessage(uSt(us([t string])), [clr state] == 1, [wait state] == 1, k ? COLS[[bg indexOfSelectedItem]].c : -1, k ? COLS[[fg indexOfSelectedItem]].c : -1); };
+    Fn chk = [&] { Disk x; x.img = disk.bootSector(); try { apply(x); [room setStringValue:@"It fits."]; [okb setEnabled:[[t string] length] > 0]; } catch (Err& e) { [room setStringValue:ns(e.what())]; [okb setEnabled:NO]; } };
+    clr = d.check(16, 230, 200, "Clear the screen first", true, chk); wait = d.check(226, 230, 200, "Wait for a key", true, chk); col = d.check(16, 262, 110, "Set colours:", false, chk); fg = d.combo(126, 258, 130, names, 0, chk); d.label(260, 263, 50, 18, "text on"); bg = d.combo(312, 258, 134, names, 5, chk); okb = d.ok("Install"); [okb setKeyEquivalent:@""]; d.cancel(); d.f->onText = new Fn(chk); chk(); if (d.run(t) != 1) return false; try { apply(disk); return true; } catch (Err& e) { errorBox(e.what()); return false; }
+}
+static bool bootDlg(Disk& k) {
+    Dlg d("Boot sector", 720, 520); bool changed = false; NSTextField* info = d.label(14, 10, 692, 70, ""); NSScrollView* sv; NSTextView* t = newText(NSMakeRect(14, 84, 692, 344), &sv, false, false); [sv setBorderType:(NSBorderType)1]; [d.v addSubview:sv]; NSButton* mk;
+    auto show = [&] {
+        const uint8_t* p = k.img.data(); bool x = k.bootExecutable(); [info setStringValue:ns(std::string(x ? "Bootable: the ST runs this boot sector's code when it starts." : "Not bootable: the ST ignores any code in this boot sector.") + fmt("  Checksum $%04X (a bootable disk has $1234).\n%u bytes a sector, %u sectors a cluster, %u FATs of %u sectors, %u main folder entries, %u sectors in all,\n%u sectors a track, %u sides, media $%02X, serial number $%02X%02X%02X", k.bootSum(), le16(p + 11), p[13], p[16], le16(p + 22), le16(p + 17), le16(p + 19), le16(p + 24), le16(p + 26), p[21], p[8], p[9], p[10]))];
+        unsigned s = 0x1E; if (p[0] == 0x60) { s = p[1] ? 2 + (int8_t)p[1] : 2 + be16(p + 2); if (s < 2 || s > 500 || (s & 1)) s = 0x1E; } setText(t, stU(plain((p[0] == 0x60 ? listing68k(p, p[1] ? 2 : 4, 0, 1) : fmt("000000  %02X%02X (no branch, so not started by TOS)\n", p[0], p[1])) + "\n" + listing68k(p + s, 512 - s, s, 400)))); [mk setTitle:ns(x ? "Make Not Bootable" : "Make Bootable")];
+    };
+    auto edit = [&](Fn f) { try { f(); changed = true; show(); } catch (Err& e) { errorBox(e.what()); } };
+    d.button(8, 436, 140, "Boot Message...", [&] { if (k.bootExecutable() && alertBox("This disk already has boot code.\n\nMany games need theirs to start. Replace it with a message?", { "Cancel", "Replace" }) != 1) return; if (bootMsg(k)) { changed = true; show(); } }); mk = d.button(150, 436, 160, "", [&] { edit([&] { k.setBootExecutable(!k.bootExecutable()); }); }); d.button(312, 436, 160, "Remove Boot Code", [&] { if (alertBox("Remove the code from this boot sector?\n\nThe disk's size details are kept. Many games will not start without their boot code.", { "Cancel", "Remove" }) == 1) edit([&] { k.cleanBoot(); }); });
+    d.button(8, 478, 140, "Save to File...", [&] { std::string f = saveFile("Save boot sector", "BOOT.BIN", ""); if (!f.empty()) try { writeFile(f, k.bootSector()); } catch (Err& e) { errorBox(e.what()); } }); d.button(150, 478, 160, "Load from File...", [&] { std::vector<std::string> f; if (openFiles("Load a boot sector", f, false, false)) edit([&] { k.importBoot(readFile(f[0])); }); }); d.ok("Close"); show(); d.run(); return changed;
+}
+
+// ------------------------------------------------------------ commands on files
+static bool one(DirEnt& e, bool file = true) { auto v = selected(); if (v.size() != 1 || (file && v[0].isDir())) { status(file ? "Select one file first." : "Select one item first."); NSBeep(); return false; } e = v[0]; return true; }
+static void replaceFile(const DirEnt& e, const Bytes& b, const std::string& what) { uint16_t d, t; nowSt(d, t); if (change(what, [&] { A.disk.write(curDir(), e.name, b, d, t, e.attr); })) refresh(e.name); }
+static void doDisasm() { DirEnt e; if (!needDos() || !one(e)) return; try { Bytes b = A.disk.read(e); std::string t = codeText(b, 200000); editor(stU(e.name) + " - 68000 code", b, false, true, 0, 0, &t); } catch (Err& x) { errorBox(x.what()); } }
+static void doView() { DirEnt e; if (!needDos() || !one(e)) return; try { Bytes b = A.disk.read(e); std::string n = stU(e.name); Pic p = loadPicture(b, extOf(e.name)); if (p.ok()) { pictureWin(n + " - " + p.info, p); return; } if (b.size() && isProgram(b)) { doDisasm(); return; } editor(n, b, !looksText(b), true); } catch (Err& x) { errorBox(x.what()); } }
+static void doEdit(bool hex) { DirEnt e; if (!needDos() || !one(e)) return; try { Bytes b = A.disk.read(e), o = b; bool h = hex || !looksText(b); if (editor(stU(e.name) + (h ? " - Edit hex" : " - Edit text"), b, h, false) && b != o) { replaceFile(e, b, "editing " + stU(e.name)); status("Changed " + stU(e.name) + ". Use Save to write the disk image."); } } catch (Err& x) { errorBox(x.what()); } }
+static void doDelete() { if (!needDos()) return; auto v = selected(); if (v.empty()) return; bool f = false; for (auto& e : v) f |= e.isDir(); std::string m = v.size() == 1 ? "Delete " + stU(v[0].name) + "?" : fmt("Delete these %d items?", (int)v.size()); m += f ? "\n\nEverything inside the folder goes too. Undo gets it back." : "\n\nUndo gets it back."; if (alertBox(m, { "Delete", "Cancel" }) != 0) return; if (change("deleting", [&] { for (auto& e : v) A.disk.remove(e); })) { refresh(); status("Deleted. Use Undo to get it back."); } }
+static void doRename() { DirEnt e; if (!needDos() || !one(e, false)) return; std::string n = stU(e.name); if (!inputDlg("Rename", "New name (8 letters, a dot, 3 letters):", n)) return; std::string s = upper(uSt(n)); if (s != e.name && change("renaming " + stU(e.name), [&] { A.disk.rename(curDir(), e, s); })) refresh(s); }
+static void doMkdir(bool text) { if (!needDos()) return; std::string n = text ? "README.TXT" : "NEWDIR"; if (!inputDlg(text ? "New text file" : "New folder", "Name (8 letters, a dot, 3 letters):", n)) return; std::string s = upper(uSt(n)); uint16_t d, t; nowSt(d, t); DirEnt e; if (text && A.disk.find(curDir(), s, e)) { errorBox(n + " already exists."); return; } if (change(text ? "new file" : "new folder", [&] { if (text) A.disk.write(curDir(), s, Bytes(), d, t); else A.disk.mkdir(curDir(), s, d, t); })) { refresh(s); if (text) doEdit(false); } }
+static void doAttr() { if (!needDos()) return; auto v = selected(); if (v.empty()) return; static const int bit[] = { 1, 2, 4 }; Dlg d("Attributes", 260, 150); static const char* nm[] = { "Read only", "Hidden", "System" }; NSButton* c[3]; for (int i = 0; i < 3; i++) { int n = 0; for (auto& e : v) n += (e.attr & bit[i]) != 0; c[i] = d.check(18, 14 + i * 24, 220, nm[i], false); if (n && n != (int)v.size()) { [c[i] setAllowsMixedState:YES]; [c[i] setState:NSMixedState]; } else [c[i] setState:n > 0]; } d.ok(); d.cancel(); if (d.run() != 1) return; if (change("attributes", [&] { for (auto& e : v) { int a = e.attr; for (int i = 0; i < 3; i++) if ([c[i] state] == 1) a |= bit[i]; else if (![c[i] state]) a &= ~bit[i]; A.disk.setAttr(e, a); } })) refresh(v[0].name); }
+static void uncrunch(bool useUpx) { DirEnt e; if (!needDos() || !one(e) || (useUpx && !findUpx())) return; try { Bytes b = A.disk.read(e), r = useUpx ? upx(b, false) : uncrunchProgram(b); replaceFile(e, r, "uncrunching"); status(stU(e.name) + ": " + commas(b.size()) + " -> " + commas(r.size()) + " bytes"); } catch (Err& x) { errorBox(x.what()); } }
+static void crunchSel(int how) {      // every selected program, as one undo step
+    if (!needDos()) return; std::vector<DirEnt> v; for (auto& e : selected()) if (!e.isDir() && isPrgName(e.name)) v.push_back(e); if (v.empty()) { errorBox("Select a program first.\n\nPRG, TOS, TTP, APP and GTP files can be crunched."); return; } if (how == 2 && !findUpx()) return; int ok = 0; unsigned long was = 0, now = 0; std::string bad;
+    bool done = change("crunching", [&] { for (auto& e : v) try { Bytes b = A.disk.read(e), o; std::string why; if (!canCrunch(b, why)) throw Err("It cannot be crunched: " + why + "."); o = how == 2 ? upx(b, true) : crunchProgram(b); if (o.size() >= b.size()) throw Err("It does not get any smaller."); A.disk.write(curDir(), e.name, o, e.date, e.time, e.attr); ok++; was += b.size(); now += o.size(); } catch (Err& x) { bad += stU(e.name) + ": " + x.what() + "\n"; } });
+    if (!done) return; if (ok) { refresh(v[0].name); status((v.size() == 1 ? stU(v[0].name) : fmt("Crunched %d program(s)", ok)) + ": " + commas(was) + " -> " + commas(now) + " bytes"); } if (!bad.empty()) { if (v.size() == 1) errorBox(bad); else report("Not crunched", bad); }
+}
+static void doUnpack() {
+    DirEnt e; if (!needDos() || !one(e)) return;
+    try {
+        Bytes b = A.disk.read(e); std::string k, base = e.name.substr(0, e.name.find('.')); uint16_t d, t; nowSt(d, t);
+        if (isArchive(b, "", &k)) { auto v = openArchive(b); int r = alertBox(stU(e.name) + fmt(" holds %d item(s).\n\nUnpack into the new folder ", (int)v.size()) + stU(base) + ", or right here?", { "New Folder", "Cancel", "Right Here" }); if (r == 1) return; Adder a; if (change("unpacking " + stU(e.name), [&] { unsigned c = curDir(); if (r == 0) { base = uniqueName(A.disk, c, base); c = A.disk.mkdir(c, base, d, t); } addArc(a, c, v); if (r == 0) a.last = base; })) finishAdd(a); return; }
+        if (isCrunched(b)) { uncrunch(false); return; } Packed p;
+        if (findPacked(b, p)) {
+            Bytes o = unpack(b, p); std::string m = stU(e.name) + " is packed with " + p.name + ".\n\n" + commas(b.size()) + " -> " + commas(o.size()) + " bytes. "; if (p.offset && !isProgram(o)) { if (alertBox(m + "This is a self-unpacking program. What is inside is not a complete program file, so it will be saved next to it as raw data.", { "Save Data", "Cancel" }) != 0) return; std::string n = uniqueName(A.disk, curDir(), base + ".BIN"); if (change("unpacking", [&] { A.disk.write(curDir(), n, o, d, t); })) refresh(n); return; }
+            int r = alertBox(m + "Replace the packed file, or keep both?", { "Replace", "Cancel", "Keep Both" }); if (r == 1) return; std::string n = r == 0 ? e.name : uniqueName(A.disk, curDir(), e.name); if (change("unpacking", [&] { A.disk.write(curDir(), n, o, d, t); })) { refresh(n); status(stU(n) + " unpacked, " + commas(o.size()) + " bytes"); } return;
+        }
+        std::string h = packerHint(b); if (h == "UPX") { uncrunch(true); return; } errorBox(h.empty() ? stU(e.name) + " is not packed in a way this program knows.\n\nIt unpacks ZIP, LZH, Pack-Ice, JAM, Rob Northen, PowerPacker and others, and UPX if you have it." : stU(e.name) + " looks like it is packed with " + h + ", which cannot be unpacked here.");
+    } catch (Err& x) { errorBox(x.what()); }
+}
+static void addPicture(bool clip) { if (!needDos()) return; std::string n; Bytes b; if (!pictureDlg(clip, n, b)) return; Adder a; uint16_t d, t; nowSt(d, t); if (change("adding a picture", [&] { addData(a, curDir(), stU(n), b, d, t); })) finishAdd(a); }
+static void doPaste() { if (!needDos()) return; auto v = dropped([NSPasteboard generalPasteboard]); if (!v.empty()) { addPaths(v, curDir()); return; } Raw r; if (clipPicture(r)) addPicture(true); else status("There are no files on the clipboard."); }
+static void exportMedia() { DirEnt e; if (!needDos() || !one(e)) return; try { Bytes b = A.disk.read(e); std::string base = macName(e.name.substr(0, e.name.find('.'))); if (Sound w = loadSound(b, extOf(e.name)); w.ok()) { std::string f = saveFile("Save as a WAV sound", base + ".wav", "wav"); if (!f.empty()) { writeFile(f, makeWav(w)); status("Saved " + f); } return; } Raw r; if (!fromPic(loadPicture(b, extOf(e.name)), r)) { errorBox(stU(e.name) + " is not a picture or sound this program can read."); return; } std::string f = saveFile("Save as a PNG picture", base + ".png", "png"); if (f.empty()) return; Bytes px((size_t)r.w * r.h * 3); for (size_t i = 0; i < r.px.size(); i++) { px[i * 3] = r.px[i] >> 16; px[i * 3 + 1] = r.px[i] >> 8; px[i * 3 + 2] = r.px[i]; } size_t n = 0; void* z = tdefl_write_image_to_png_file_in_memory(px.data(), r.w, r.h, 3, &n); if (!z) throw Err("The PNG could not be made."); Bytes out((uint8_t*)z, (uint8_t*)z + n); mz_free(z); writeFile(f, out); status("Saved " + f); } catch (Err& x) { errorBox(x.what()); } }
+static void doAutorun() {
+    DirEnt e; if (!needDos() || !one(e)) return; std::string x = extOf(e.name); if (!isPrgName(e.name)) { errorBox("Select a program (PRG, TOS or APP) first."); return; } Dlg g("Start a program at boot", 480, 236); g.label(16, 12, 450, 18, "Program: " + stU(e.name)); bool gem = x == "APP" || x == "GTP"; auto r = g.radios(16, 40, 440, 72, { "Copy it to the AUTO folder", "Start it from the desktop (DESKTOP.INF)" }, gem); g.label(36, 62, 430, 44, "Works on every TOS. For games, demos and TOS programs that do not use GEM. If it loads other files, they must be found from the main folder.", true); g.label(36, 134, 430, 18, "For GEM programs. Needs TOS 1.04 or newer.", true); g.ok(); g.cancel(); if (g.run() != 1) return; uint16_t d, t; nowSt(d, t);
+    try {
+        Bytes b = A.disk.read(e); if (radioSel(r) == 0) { std::string n = e.name.substr(0, e.name.find('.')) + ".PRG"; if (change("start at boot", [&] { DirEnt a; unsigned c = A.disk.find(0, "AUTO", a) && a.isDir() ? a.cluster : A.disk.mkdir(0, "AUTO", d, t); A.disk.write(c, n, b, d, t); })) { refresh(e.name); status("Copied to AUTO\\" + stU(n) + ". The ST runs it when it starts."); } return; }
+        std::string path = "A:\\"; for (auto& p : A.cwd) path += p.name + "\\"; path += e.name; std::string z = "#Z " + std::string(x == "TOS" || x == "TTP" ? "00 " : "01 ") + path + "@ \r\n", inf; DirEnt o;
+        if (A.disk.find(0, "DESKTOP.INF", o)) { Bytes q = A.disk.read(o); std::string s(q.begin(), q.end()), l; for (size_t i = 0; i <= s.size(); i++) if (i == s.size() || s[i] == '\n') { if (!l.empty() && l.back() == '\r') l.pop_back(); if (l.rfind("#Z", 0) && (!l.empty() || i < s.size())) inf += l + (l == "\x1A" ? "" : "\r\n"); l.clear(); } else l += s[i]; }
+        else inf = "#a000000\r\n#b000000\r\n#c7770007000600070055200505552220770557075055507703111103\r\n#d                                             \r\n#E 98 01 \r\n#W 00 00 02 06 26 0C 00 @\r\n#W 00 00 02 08 26 0C 00 @\r\n#W 00 00 02 0A 26 0C 00 @\r\n#W 00 00 02 0D 26 0C 00 @\r\n#M 00 00 00 FF A FLOPPY DISK@ @ \r\n#M 01 00 00 FF B FLOPPY DISK@ @ \r\n#T 00 03 02 FF   TRASH@ @ \r\n#F FF 04   @ *.*@ \r\n#D FF 01   @ *.*@ \r\n#G 03 FF   *.APP@ @ \r\n#G 03 FF   *.PRG@ @ \r\n#P 03 FF   *.TTP@ @ \r\n#F 03 04   *.TOS@ @ \r\n";
+        inf = z + inf; if (change("start at boot", [&] { A.disk.write(0, "DESKTOP.INF", Bytes(inf.begin(), inf.end()), d, t); })) { refresh(e.name); status("DESKTOP.INF now starts " + stU(path) + " on TOS 1.04 or newer."); }
+    } catch (Err& q) { errorBox(q.what()); }
+}
+
+// ------------------------------------------------------------ disk commands
+static const struct { const char* name; Geometry g; const char* note; } FORMATS[] = {
+    { "720 KB - double sided, 9 sectors, 80 tracks", { 80, 2, 9 }, "The standard double-sided disk." }, { "360 KB - single sided, 9 sectors, 80 tracks", { 80, 1, 9 }, "The standard single-sided disk (SF354 drive)." }, { "400 KB - single sided, 10 sectors, 80 tracks", { 80, 1, 10 }, "Works on real drives." }, { "800 KB - double sided, 10 sectors, 80 tracks", { 80, 2, 10 }, "Works on real drives and is the usual choice for more room." }, { "820 KB - double sided, 10 sectors, 82 tracks", { 82, 2, 10 }, "Works on most real drives." }, { "880 KB - double sided, 11 sectors, 80 tracks", { 80, 2, 11 }, "Fine in emulators and Goteks. Unreliable on real floppies." }, { "902 KB - double sided, 11 sectors, 82 tracks", { 82, 2, 11 }, "Fine in emulators and Goteks. Unreliable on real floppies." }, { "1.44 MB - high density, 18 sectors, 80 tracks", { 80, 2, 18 }, "Needs a TT, a Falcon or an ST with an HD drive." } };
+static const int NFORMATS = sizeof FORMATS / sizeof *FORMATS;
+static void doNew() { static int last; std::vector<std::string> n; for (auto& f : FORMATS) n.push_back(f.name); Dlg d("New disk", 440, 156); d.label(16, 18, 50, 18, "Size:"); NSTextField* note; NSPopUpButton* c = nil; c = d.combo(66, 13, 358, n, last, [&] { [note setStringValue:ns(FORMATS[[c indexOfSelectedItem]].note)]; }); d.label(16, 52, 50, 18, "Label:"); NSTextField* e = d.edit(68, 49, 150, ""); note = d.label(68, 80, 360, 18, FORMATS[last].note, true); d.ok("Create"); d.cancel(); if (d.run(e) != 1 || !okToLose()) return; last = (int)[c indexOfSelectedItem]; try { Disk k = Disk::format(FORMATS[last].g, ""); std::string l = uSt(us([e stringValue])); if (!l.empty()) { uint16_t a, b; nowSt(a, b); k.setLabel(l, a, b); } A.msa = false; setDisk(std::move(k), "", "NewDisk.st", true); status("New disk. Drop files on it, then press Save."); } catch (Err& x) { errorBox(x.what()); } }
+static void doCheck() { if (!needDisk()) return; auto show = [&](bool rep) { CheckReport r = A.disk.check(); std::string s; for (auto& l : r.lines) s += stU(l) + "\n"; s += r.problems ? fmt("\n%d problem(s) found.", r.problems) : "\nNo problems found."; if (r.repairable) s += "\n\nRepair frees the lost clusters and makes both FAT copies match. It does not change any file. Undo reverses it."; else if (r.crossLinked) s += "\n\nFiles that share clusters need sorting out by hand: extract them, delete them and add the good one back."; return report("Check disk - " + A.title, s, rep && r.repairable ? "Repair" : nullptr); }; if (show(true) && change("repairing the disk", [&] { A.disk.repair(); })) { refresh(); show(false); } }
+static void doProps() { if (!needDisk()) return; Disk& d = A.disk; int files = 0, dirs = 0; d.walk(0, "", [&](const std::string&, const DirEnt& e) { e.isDir() ? dirs++ : files++; }); std::string s = "File:  " + (A.path.empty() ? A.title + " (not saved yet)" : A.path) + fmt("\nLayout:  %d tracks, %d side(s), %d sectors\nSize:  ", d.geo.tracks, d.geo.sides, d.geo.spt) + commas(d.img.size()) + " bytes\nBoot sector:  " + (d.bootExecutable() ? "bootable" : "not bootable") + "\n"; if (d.dos) s += "Label:  " + (d.label().empty() ? "(none)" : stU(d.label())) + fmt("\nFiles:  %d, in %d folder(s)\nFree:  ", files, dirs) + commas(d.freeBytes()) + " of " + commas(d.totalBytes()) + fmt(" bytes\nCluster:  %u bytes\nMain folder:  %u entries at most", d.clusterBytes(), d.rootEnts); else s += "\nNo GEMDOS file system. The disk loads its data straight from sectors, or it is not formatted."; try { s += "\n\nAs .MSA:  " + commas(d.saveMSA().size()) + " bytes"; } catch (Err&) {} if (!d.note.empty()) s += "\n\n" + d.note; report("Disk information", s); }
+static void doRebuild(int i) { if (!needDos()) return; if (alertBox(std::string("Copy all files onto a new disk of this size?\n\n") + FORMATS[i].name + "\n\nThe files end up in one piece each. The original image is not touched; you name the new disk when you save it." + (A.disk.bootExecutable() ? "\n\nThis disk has its own boot code, which will not be copied. A game that starts from it may not work on the new disk." : ""), { "Copy", "Cancel" }) != 0) return; try { Disk d = A.disk.rebuild(FORMATS[i].g); if (!okToLose()) return; std::string t = A.title; size_t k = t.rfind('.'); t.insert(k == std::string::npos ? t.size() : k, "_new"); setDisk(std::move(d), "", t, true); status("All files were copied to the new disk. Use Save to name it."); } catch (Err& e) { errorBox(e.what()); } }
+static void doUndelete() {
+    if (!needDos()) return; Disk k = A.disk; bool changed = false; for (;;) { auto l = k.listDeleted(curDir()); if (l.empty()) { if (!changed) errorBox("No deleted files were found in this folder."); break; } std::vector<std::string> n; for (auto& e : l) n.push_back(stU(e.name) + "   " + commas(e.size) + " bytes"); Dlg d("Undelete files in this folder", 420, 190); d.label(16, 12, 390, 34, "Deleting wipes the first letter of a name. Pick a file and type that letter."); NSPopUpButton* c = d.combo(14, 52, 392, n, 0); d.label(16, 90, 80, 18, "First letter:"); NSTextField* e = d.edit(98, 87, 34, ""); d.ok("Recover"); d.cancel("Done"); if (d.run(e) != 1) break; std::string s = upper(uSt(us([e stringValue]))); if (s.empty()) { errorBox("Type the first letter of the name."); continue; } try { k.undelete(curDir(), l[[c indexOfSelectedItem]], s[0]); changed = true; } catch (Err& x) { errorBox(x.what()); } }
+    if (changed && change("undeleting", [&] { A.disk.img = k.img; })) refresh();
+}
+static bool settingsDlg() { Dlg d("Settings", 520, 190); NSTextField *h, *u; d.label(16, 20, 80, 18, "Emulator:"); h = d.edit(98, 17, 310, S.hatari); d.button(410, 13, 100, "Browse...", [&] { std::vector<std::string> f; if (openFiles("Choose Hatari or another ST emulator", f, false, false)) [h setStringValue:ns(f[0])]; }); d.label(16, 54, 80, 18, "UPX:"); u = d.edit(98, 51, 310, S.upx); d.button(410, 47, 100, "Browse...", [&] { std::vector<std::string> f; if (openFiles("Choose the upx program", f, false, false)) [u setStringValue:ns(f[0])]; }); NSButton* b = d.check(98, 88, 400, "Keep a .bak copy the first time a disk image is saved", S.bak); d.ok(); d.cancel(); if (d.run() != 1) return false; S.hatari = us([h stringValue]); S.upx = us([u stringValue]); S.bak = [b state] == 1; saveSettings(); return true; }
+static void doTest() {
+    if (!needDisk()) return; if (!exists(S.hatari)) { if (alertBox("Which emulator should open the disk?\n\nHatari is a free ST emulator for the Mac. Choose it from your Applications folder.", { "Choose...", "Cancel" }) != 0) return; std::vector<std::string> f; if (!openFiles("Choose Hatari or another ST emulator", f, false, false)) return; S.hatari = f[0]; saveSettings(); }
+    try { std::string f = tempDir("test") + "/TEST.ST", log, n = baseName(S.hatari), l = n; for (char& c : l) c = tolower(c); writeFile(f, A.disk.saveST()); bool hat = l.find("hatari") != std::string::npos, app = extOf(n) == "APP"; int c; if (app && hat) c = runTool({ "/usr/bin/open", "-n", "-a", S.hatari, "--args", "--disk-a", f }, &log); else if (app) c = runTool({ "/usr/bin/open", "-a", S.hatari, f }, &log); else { signal(SIGCHLD, SIG_IGN); pid_t k = fork(); if (!k) { if (hat) execl(S.hatari.c_str(), S.hatari.c_str(), "--disk-a", f.c_str(), nullptr); else execl(S.hatari.c_str(), S.hatari.c_str(), f.c_str(), nullptr); _exit(127); } c = k < 0; signal(SIGCHLD, SIG_DFL); } if (c) throw Err("The emulator would not start.\n\n" + log); status("Started " + n + " with a copy of the disk. Nothing the emulator writes comes back here."); } catch (Err& e) { errorBox(e.what()); }
+}
+static const char* KEYS = "Getting files in and out\n  Drag files or folders from the Finder onto the list to add them.\n  Drag files out of the list to copy them to the Finder.\n  Copy and Paste work with the Finder too.\n  Drag onto a folder in the list to move files into it.\n  Names are changed to 8.3 capitals. Long names that clash get _1, _2...\n  ZIP and LZH files can be unpacked straight onto the disk.\n\nDisk images\n  Opens .ST, .MSA, .DIM and .STX, also inside ZIP. Saves .ST and .MSA.\n  Nothing is written until you press Save. The first Save keeps a .bak copy.\n  Undo goes back 30 steps.\n\nCrunching\n  Right-click programs to crunch them; you can select several.\n  Right-click also sets what happens when you add programs.\n\nKeys\n  Return\tOpen a folder, or view a file\n  Space\tView\n  Backspace, Cmd+Up\tGo up a folder\n  Cmd+Backspace\tDelete\n  Cmd+Z, Shift+Cmd+Z\tUndo, redo\n  Cmd+I, Shift+Cmd+I\tAdd files, add a folder\n  Cmd+E, Shift+Cmd+E\tExtract selected, extract all\n  F2 to F7\tRename, view, edit, test, unpack, new folder\n\nIn the hex and text editors\n  Cmd+F finds, Cmd+G finds the next one, Cmd+S saves, Esc closes.\n  In hex, Tab switches between numbers and letters. Start a search with $ for hex, like $4E 75.";
+static void about() { Dlg d("About ST Disk Manager", 400, 196); NSTextField* t = d.label(16, 14, 368, 24, "ST Disk Manager " VER " for Mac"); [t setFont:ui(17, true)]; d.label(16, 42, 368, 18, "by TjLaZer 2026"); d.label(16, 66, 368, 34, "Views, edits and copies files on Atari ST .ST and .MSA disk images."); d.label(16, 104, 368, 44, "Uses ancient by Teemu Suutari, lhasa by Simon Howard and miniz by Rich Geldreich. Their licences come with the app.", true); d.ok(); d.run(); }
+
+static bool enabled(int id) {
+    bool dos = A.open && A.disk.dos; if (id >= CM_RECENT0 && id < CM_RECENT0 + 20) return true; if (id >= CM_RESIZE0 && id < CM_RESIZE0 + NFORMATS) return dos;
+    switch (id) {
+    case CM_SAVE: case CM_SAVEAS: case CM_BOOT: case CM_CHECK: case CM_SECTORS: case CM_PROPS: case CM_TEST: return A.open;
+    case CM_ADD: case CM_ADDFOLDER: case CM_EXTRACTALL: case CM_NEWFOLDER: case CM_NEWTEXT: case CM_LABEL: case CM_UNDEL: case CM_PICTURE: case CM_PASTEPIC: case CM_PASTE: case CM_SELALL: return dos; case CM_UP: return !A.cwd.empty(); case CM_UNDO: return !undoS.empty(); case CM_REDO: return !redoS.empty(); }
+    if (id == CM_ENTER) return selection(true).size() == 1; auto v = selected(); bool file = v.size() == 1 && !v[0].isDir();
+    switch (id) { case CM_EXTRACT: case CM_DELETE: case CM_COPY: case CM_ATTR: return !v.empty(); case CM_RENAME: return v.size() == 1; case CM_VIEW: case CM_EDIT: case CM_EDITHEX: case CM_UNPACK: case CM_UPXUNPACK: case CM_DISASM: return file; case CM_AUTORUN: return file && isPrgName(v[0].name); case CM_SAVEPNG: return file && (P.pic.ok() || P.snd.ok()); case CM_CRUNCH: case CM_UPXPACK: for (auto& e : v) if (!e.isDir() && isPrgName(e.name)) return true; return false; } return true;
+}
+static void command(int id) {
+    if (id >= CM_RECENT0 && id < CM_RECENT0 + (int)S.recent.size()) { openPath(std::string(S.recent[id - CM_RECENT0])); return; } if (id >= CM_RESIZE0 && id < CM_RESIZE0 + NFORMATS) { doRebuild(id - CM_RESIZE0); return; } std::vector<std::string> f; statMsg.clear();
+    switch (id) {
+    case CM_NEW: doNew(); break; case CM_OPEN: if (openFiles("Choose an Atari ST disk image", f, false, false, true, { "st", "msa", "dim", "stx", "zip", "lzh", "lha", "gz", "ST", "MSA", "DIM", "STX", "ZIP", "LZH" })) openPath(f[0]); break; case CM_SAVE: doSave(false); break; case CM_SAVEAS: doSave(true); break; case CM_TOMSA: batchConvert(true); break; case CM_TOST: batchConvert(false); break;
+    case CM_ADD: if (needDos() && openFiles("Choose files to add to the disk", f, true, true)) addPaths(f, curDir()); break; case CM_ADDFOLDER: if (needDos() && openFiles("Choose a folder to add to the disk", f, true, true, false)) addPaths(f, curDir()); break; case CM_EXTRACT: extract(selected(), "Extract the selected files to"); break; case CM_EXTRACTALL: if (needDos()) extract(A.disk.list(0), "Extract all files to"); break;
+    case CM_NEWFOLDER: doMkdir(false); break; case CM_NEWTEXT: doMkdir(true); break; case CM_DELETE: doDelete(); break; case CM_RENAME: doRename(); break; case CM_ATTR: doAttr(); break; case CM_UNDO: swapUndo(undoS, redoS, "Undid "); break; case CM_REDO: swapUndo(redoS, undoS, "Redid "); break; case CM_COPY: if (toBoard([NSPasteboard generalPasteboard])) status("Copied. Paste in the Finder, or on another disk."); break; case CM_PASTE: doPaste(); break; case CM_SELALL: [table selectRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(upRow(), A.items.size())] byExtendingSelection:NO]; break; case CM_UP: goUp(); break;
+    case CM_ENTER: { auto v = selection(true); if (v.size() == 1) { if (v[0] < 0) goUp(); else if (A.items[v[0]].isDir()) enterDir(DirEnt(A.items[v[0]])); else doView(); } break; }
+    case CM_VIEW: doView(); break; case CM_EDIT: doEdit(false); break; case CM_EDITHEX: doEdit(true); break; case CM_UNPACK: doUnpack(); break; case CM_CRUNCH: crunchSel(1); break; case CM_UPXPACK: crunchSel(2); break; case CM_UPXUNPACK: uncrunch(true); break; case CM_DISASM: doDisasm(); break; case CM_PICTURE: addPicture(false); break; case CM_PASTEPIC: addPicture(true); break; case CM_SAVEPNG: exportMedia(); break;
+    case CM_PK_ASK: S.packAsk = true; saveSettings(); status("It will ask when you add programs."); break; case CM_PK_NEVER: S.packAsk = false; S.pack = 0; saveSettings(); status("Programs are added as they are."); break; case CM_PK_BUILTIN: S.packAsk = false; S.pack = 1; saveSettings(); status("Programs are crunched with the built-in packer when you add them."); break; case CM_PK_UPX: if (findUpx()) { S.packAsk = false; S.pack = 2; saveSettings(); status("Programs are crunched with UPX when you add them."); } break;
+    case CM_BOOT: if (needDisk()) { Disk d = A.disk; if (bootDlg(d) && change("boot sector", [&] { A.disk.img = d.img; })) refresh(); } break; case CM_CHECK: doCheck(); break; case CM_PROPS: doProps(); break; case CM_AUTORUN: doAutorun(); break; case CM_UNDEL: doUndelete(); break;
+    case CM_LABEL: if (needDos()) { std::string s = stU(A.disk.label()); if (inputDlg("Disk label", "Label (up to 11 letters, empty for none):", s)) { uint16_t d, t; nowSt(d, t); if (change("disk label", [&] { A.disk.setLabel(uSt(s), d, t); })) refresh(); } } break;
+    case CM_SECTORS: if (needDisk()) { Bytes b = A.disk.img; if (editor(A.title + " - Edit sectors", b, true, false, A.disk.geo.spt, A.disk.geo.sides) && b != A.disk.img) { change("editing sectors", [&] { A.disk.img = b; A.disk.note.clear(); A.disk.mount(); }); A.cwd.clear(); refresh(); } } break;
+    case CM_TEST: doTest(); break; case CM_SETTINGS: settingsDlg(); break; case CM_ABOUT: about(); break; case CM_KEYS: report("Tips and keys", KEYS); break; case CM_WINDOW_CLOSE: { [win performClose:nullptr]; } break;
+    } [statV setNeedsDisplay:YES];
+}
+
+// ------------------------------------------------------------ menus
+static NSMenuItem* item(NSMenu* m, const char* t, int id, const char* key = "", NSUInteger mod = NSEventModifierFlagCommand) { NSMenuItem* i = [[[NSMenuItem alloc] initWithTitle:ns(t) action:@selector(cmd:) keyEquivalent:ns(key)] autorelease]; if (*key) [i setKeyEquivalentModifierMask:mod]; [i setTarget:ctl]; [i setTag:id]; [m addItem:i]; return i; }
+static NSMenuItem* sys(NSMenu* m, const char* t, SEL a, const char* key = "", NSUInteger mod = NSEventModifierFlagCommand) { NSMenuItem* i = [[[NSMenuItem alloc] initWithTitle:ns(t) action:a keyEquivalent:ns(key)] autorelease]; if (*key) [i setKeyEquivalentModifierMask:mod]; [m addItem:i]; return i; }
+static void sep(NSMenu* m) { [m addItem:[NSMenuItem separatorItem]]; }
+static NSMenu* sub(NSMenu* m, const char* t) { NSMenuItem* i = [[[NSMenuItem alloc] initWithTitle:ns(t) action:nullptr keyEquivalent:@""] autorelease]; NSMenu* s = [[[NSMenu alloc] initWithTitle:ns(t)] autorelease]; [m addItem:i]; [i setSubmenu:s]; return s; }
+#define SH (NSEventModifierFlagShift | NSEventModifierFlagCommand)
+static void crunchMenus(NSMenu* m, bool which) { if (which) { NSMenu* c = sub(m, "Crunch program"); item(c, "With the built-in packer", CM_CRUNCH); item(c, "With UPX", CM_UPXPACK); } else { NSMenu* c = sub(m, "Crunch programs when adding"); item(c, "Ask", CM_PK_ASK); item(c, "Always, with the built-in packer", CM_PK_BUILTIN); item(c, "Always, with UPX", CM_PK_UPX); item(c, "Never", CM_PK_NEVER); } }
+static NSMenu* contextMenu() {
+    NSMenu* m = [[[NSMenu alloc] initWithTitle:@""] autorelease]; item(m, "Open", CM_ENTER); item(m, "Edit", CM_EDIT); item(m, "Edit as hex", CM_EDITHEX); item(m, "Unpack...", CM_UNPACK); crunchMenus(m, true); item(m, "Disassemble", CM_DISASM); item(m, "Save picture or sound for the Mac...", CM_SAVEPNG); item(m, "Start at boot...", CM_AUTORUN); sep(m); item(m, "Add files...", CM_ADD); item(m, "Add folder...", CM_ADDFOLDER); crunchMenus(m, false); item(m, "Picture to ST screen...", CM_PICTURE); item(m, "Extract selected to Mac folder...", CM_EXTRACT); item(m, "Extract all files to Mac folder...", CM_EXTRACTALL); sep(m); item(m, "Copy", CM_COPY); item(m, "Paste", CM_PASTE); sep(m); item(m, "New folder...", CM_NEWFOLDER); item(m, "New text file...", CM_NEWTEXT); item(m, "Rename...", CM_RENAME); item(m, "Delete", CM_DELETE); sep(m); item(m, "Attributes...", CM_ATTR); return m;
+}
+static void buildMenu() {
+    NSMenu *bar = [[NSMenu alloc] initWithTitle:@""], *m = sub(bar, APP); item(m, "About ST Disk Manager", CM_ABOUT); sep(m); item(m, "Settings...", CM_SETTINGS, ","); sep(m); [NSApp setServicesMenu:sub(m, "Services")]; sep(m); sys(m, "Hide ST Disk Manager", @selector(hide:), "h"); sys(m, "Hide Others", @selector(hideOtherApplications:), "h", NSEventModifierFlagCommand | NSEventModifierFlagOption); sys(m, "Show All", @selector(unhideAllApplications:)); sep(m); sys(m, "Quit ST Disk Manager", @selector(terminate:), "q");
+    m = sub(bar, "File"); item(m, "New Disk...", CM_NEW, "n"); item(m, "Open Disk...", CM_OPEN, "o"); recentM = sub(m, "Open Recent"); sep(m); item(m, "Close", CM_WINDOW_CLOSE, "w"); item(m, "Save", CM_SAVE, "s"); item(m, "Save As ST or MSA...", CM_SAVEAS, "S", SH); sep(m); item(m, "Convert Disk Images to MSA...", CM_TOMSA); item(m, "Convert Disk Images to ST...", CM_TOST);
+    m = sub(bar, "Edit"); item(m, "Undo", CM_UNDO, "z"); item(m, "Redo", CM_REDO, "Z", SH); sep(m); sys(m, "Cut", @selector(cut:), "x"); sys(m, "Copy", @selector(copy:), "c"); sys(m, "Paste", @selector(paste:), "v"); sys(m, "Select All", @selector(selectAll:), "a"); sep(m); sys(m, "Find", @selector(findText:), "f"); sys(m, "Find Next", @selector(findNext:), "g"); sep(m); item(m, "Rename...", CM_RENAME); item(m, "Delete", CM_DELETE, "\b"); item(m, "Attributes...", CM_ATTR);
+    m = sub(bar, "Files"); item(m, "Add Files...", CM_ADD, "i"); item(m, "Add Folder...", CM_ADDFOLDER, "I", SH); item(m, "Extract Selected to Mac Folder...", CM_EXTRACT, "e"); item(m, "Extract All Files to Mac Folder...", CM_EXTRACTALL, "E", SH); sep(m); item(m, "New Folder...", CM_NEWFOLDER, "N", SH); item(m, "New Text File...", CM_NEWTEXT); sep(m); item(m, "View", CM_VIEW, "y"); item(m, "Edit", CM_EDIT); item(m, "Edit as Hex", CM_EDITHEX); item(m, "Disassemble", CM_DISASM, "d"); item(m, "Save Picture or Sound for the Mac...", CM_SAVEPNG); sep(m); item(m, "Unpack...", CM_UNPACK, "u"); crunchMenus(m, true); item(m, "Uncrunch with UPX", CM_UPXUNPACK); crunchMenus(m, false);
+    m = sub(bar, "Disk"); item(m, "Disk Label...", CM_LABEL); item(m, "Boot Sector...", CM_BOOT, "b"); item(m, "Start a Program at Boot...", CM_AUTORUN); sep(m); item(m, "Check Disk...", CM_CHECK); item(m, "Undelete Files...", CM_UNDEL); item(m, "Edit Sectors...", CM_SECTORS); NSMenu* z = sub(m, "Copy to a New Disk Size"); for (int i = 0; i < NFORMATS; i++) item(z, FORMATS[i].name, CM_RESIZE0 + i); sep(m); item(m, "Disk Information...", CM_PROPS);
+    m = sub(bar, "Tools"); item(m, "Picture to ST Screen...", CM_PICTURE, "p"); item(m, "Paste Picture from Clipboard...", CM_PASTEPIC); sep(m); item(m, "Test in Emulator", CM_TEST, "t"); m = sub(bar, "Help"); item(m, "Tips and Keys...", CM_KEYS, "?"); [NSApp setMainMenu:bar]; recentMenu();
+}
+
+// ------------------------------------------------------------ the controller
+static bool textFocus() { id r = [[NSApp keyWindow] firstResponder]; return r && [r isKindOfClass:[NSText class]]; }
+static std::vector<std::string>* dropV; static int dropR; static void buildWindow();
+@implementation Ctl
+#ifdef GNUSTEP      // test builds run commands from a file
+- (void)script:(id)x { FILE* f = fopen("/tmp/cmd", "r"); if (f) { char b[512] = {}; if (!fgets(b, sizeof b, f)) b[0] = 0; fclose(f); remove("/tmp/cmd"); std::string l = b; while (!l.empty() && l.back() == '\n') l.pop_back(); size_t p; [table deselectAll:nil]; while ((p = l.find(' ')) != std::string::npos) { std::string n = l.substr(0, p); l = l.substr(p + 1); for (size_t i = 0; i < A.items.size(); i++) if (A.items[i].name == n) [table selectRowIndexes:[NSIndexSet indexSetWithIndex:i + upRow()] byExtendingSelection:YES]; if (n[0] == '>') for (size_t i = 0; i < A.items.size(); i++) if (A.items[i].name == n.substr(1)) { onDrop({ "x" }, (int)i + upRow(), true); } } [self performSelector:@selector(script:) withObject:nil afterDelay:.2]; if (atoi(l.c_str())) { int c = atoi(l.c_str()); if (enabled(c)) command(c); else status("disabled"); } return; } [self performSelector:@selector(script:) withObject:nil afterDelay:.2]; }
+#endif
+- (void)later:(NSNumber*)n { if (![NSApp modalWindow]) command([(id)n intValue]); }
+- (void)cmd:(id)s { int id_ = (int)[s tag]; if ([NSApp modalWindow]) { if (id_ == CM_SAVE && editing) editSave(); else if ((id_ == CM_UNDO || id_ == CM_REDO) && textFocus()) { NSUndoManager* u = [(NSTextView*)[[NSApp keyWindow] firstResponder] undoManager]; if (id_ == CM_UNDO) { if ([u canUndo]) [u undo]; } else if ([u canRedo]) [u redo]; } else if (id_ == CM_WINDOW_CLOSE) [[NSApp keyWindow] performClose:nil]; return; } command(id_); }
+- (BOOL)validateMenuItem:(NSMenuItem*)m {
+    int t = (int)[m tag]; SEL a = [m action]; if (a == @selector(findText:) || a == @selector(findNext:)) return editing != nullptr; if (a == @selector(copy:) || a == @selector(paste:)) return ![NSApp modalWindow] && enabled(a == @selector(copy:) ? CM_COPY : CM_PASTE);
+    if (a != @selector(cmd:)) return YES; if ([NSApp modalWindow]) return (t == CM_SAVE && editing) || t == CM_UNDO || t == CM_REDO || t == CM_WINDOW_CLOSE; if (t == CM_UNDO) [m setTitle:ns(undoS.empty() ? "Undo" : "Undo " + undoS.back().what)]; if (t == CM_REDO) [m setTitle:ns(redoS.empty() ? "Redo" : "Redo " + redoS.back().what)]; if (t >= CM_PK_ASK && t <= CM_PK_NEVER) [m setState:t == (S.packAsk ? CM_PK_ASK : S.pack == 1 ? CM_PK_BUILTIN : S.pack == 2 ? CM_PK_UPX : CM_PK_NEVER)]; return enabled(t);
+}
+- (void)findText:(id)s { if (editing) editFind(); }
+- (void)findNext:(id)s { if (editing) editNext(); }
+- (void)copy:(id)s { if (![NSApp modalWindow]) command(CM_COPY); }
+- (void)paste:(id)s { if (![NSApp modalWindow]) command(CM_PASTE); }
+- (void)tab:(id)s { showPreview(); }
+- (void)play:(id)s { if (!P.snd.ok()) return; [playing stop]; [playing release]; Bytes w = makeWav(P.snd); playing = [[NSSound alloc] initWithData:[NSData dataWithBytes:w.data() length:w.size()]]; [playing play]; }
+- (void)open:(id)s { NSInteger r = [table clickedRow]; if (r >= 0 && ![NSApp modalWindow]) command(CM_ENTER); }
+- (NSInteger)numberOfRowsInTableView:(NSTableView*)t { return A.open && A.disk.dos ? (NSInteger)A.items.size() + upRow() : 0; }
+- (id)tableView:(NSTableView*)t objectValueForTableColumn:(NSTableColumn*)c row:(NSInteger)r {
+    int k = (int)r - upRow(), col = atoi(us([c identifier]).c_str()); if (k >= (int)A.items.size()) return nil; Kind kd = k < 0 ? K_UP : A.items[k].isDir() ? K_FOLDER : kindFromName(A.items[k].name);
+    if (col == 9) { static NSImage* im[8]; if (!im[kd]) { im[kd] = [[NSImage alloc] initWithSize:NSMakeSize(18, 18)]; [im[kd] lockFocus]; drawArt(artFor(kd), 1, 1, 16, true, false); [im[kd] unlockFocus]; } return im[kd]; }
+    if (k < 0) return col == 0 ? @".." : @""; auto& e = A.items[k]; switch (col) { case 0: return ns(stU(e.name)); case 1: return ns(e.isDir() ? "" : commas(e.size)); case 2: return ns(kindLabel(e.name, kd)); case 3: return ns(stDate(e.date, e.time)); case 4: return ns(std::string(e.attr & 1 ? "R" : "") + (e.attr & 2 ? "H" : "") + (e.attr & 4 ? "S" : "")); } return @"";
+}
+- (BOOL)tableView:(NSTableView*)t shouldEditTableColumn:(NSTableColumn*)c row:(NSInteger)r { return NO; }
+- (void)tableViewSelectionDidChange:(NSNotification*)n { if (!busy) { statMsg.clear(); loadPreview(); } }
+- (void)tableView:(NSTableView*)t didClickTableColumn:(NSTableColumn*)c { int k = atoi(us([c identifier]).c_str()); if (k == 9) k = 0; if (k > 3) return; if (sortCol == k && sortDown) { sortCol = -1; sortDown = false; } else if (sortCol == k) sortDown = true; else { sortCol = k; sortDown = false; } auto v = selected(); refresh(v.empty() ? "" : v[0].name); }
+- (BOOL)tableView:(NSTableView*)t writeRowsWithIndexes:(NSIndexSet*)s toPasteboard:(NSPasteboard*)pb { NSUInteger r = [s firstIndex]; if (![t isRowSelected:r]) [t selectRowIndexes:s byExtendingSelection:NO]; return toBoard(pb); }
+- (NSDragOperation)tableView:(NSTableView*)t validateDrop:(id)i proposedRow:(NSInteger)r proposedDropOperation:(NSTableViewDropOperation)o { if (dropped([i draggingPasteboard]).empty() || [NSApp modalWindow]) return NSDragOperationNone; bool own = [i draggingSource] == table; int k = (int)r - upRow(); bool folder = A.open && r >= 0 && o == NSTableViewDropOn && (k < 0 ? !A.cwd.empty() : k < (int)A.items.size() && A.items[k].isDir()); if (!folder) { if (own) return NSDragOperationNone; [t setDropRow:-1 dropOperation:NSTableViewDropOn]; } return own ? NSDragOperationMove : NSDragOperationCopy; }
+- (BOOL)tableView:(NSTableView*)t acceptDrop:(id)i row:(NSInteger)r dropOperation:(NSTableViewDropOperation)o { auto v = dropped([i draggingPasteboard]); bool own = [i draggingSource] == table; if (own) onDrop(v, (int)r, true); else { dropV = new std::vector<std::string>(v); dropR = (int)r; [self performSelector:@selector(dropLater:) withObject:nil afterDelay:0]; } return YES; }
+- (void)dropLater:(id)x { if (!dropV) return; auto v = *dropV; delete dropV; dropV = nullptr; [(id)NSApp activateIgnoringOtherApps:YES]; onDrop(v, dropR, false); }
+- (BOOL)application:(id)a openFile:(NSString*)f { if ([NSApp modalWindow]) return NO; openPath(us(f)); return YES; }
+- (BOOL)windowShouldClose:(id)w { return okToLose(); }
+- (void)windowWillClose:(NSNotification*)n { A.dirty = false; [NSApp terminate:nil]; }
+- (BOOL)applicationShouldHandleReopen:(id)a hasVisibleWindows:(BOOL)v { [win makeKeyAndOrderFront:nil]; return YES; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(id)a { if (!okToLose()) return (NSApplicationTerminateReply)NSTerminateCancel; saveSettings(); return (NSApplicationTerminateReply)NSTerminateNow; }
+- (BOOL)applicationSupportsSecureRestorableState:(id)a { return YES; }
+- (void)applicationWillFinishLaunching:(NSNotification*)n { buildMenu(); buildWindow(); }
+- (void)applicationDidFinishLaunching:(NSNotification*)n { [win makeKeyAndOrderFront:nil]; [win makeFirstResponder:table];
+#ifdef GNUSTEP
+    [self script:nil];
+#endif
+    [NSApp activateIgnoringOtherApps:YES]; NSArray* a = [[NSProcessInfo processInfo] arguments]; if ([a count] > 1 && !A.open) { std::string p = us([a objectAtIndex:1]); if (p[0] != '-' && exists(p)) openPath(p); } }
+@end
+static void buildWindow() {
+    win = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 80, 1100, 680) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO]; [win setReleasedWhenClosed:NO]; [win setMinSize:NSMakeSize(760, 440)]; [win setTitle:ns(APP)]; [win setDelegate:(id)ctl]; NSRect z = NSMakeRect(0, 0, 100, 100);
+    root = [[Root alloc] initWithFrame:NSMakeRect(0, 0, 1100, 680)]; root->onLayout = new Fn(layout); bar = [[Bar alloc] initWithFrame:NSMakeRect(0, 0, 1100, BARH)]; pathV = [[Strip alloc] initWithFrame:z]; headV = [[Strip alloc] initWithFrame:z]; statV = [[Strip alloc] initWithFrame:z];
+    table = [[Table alloc] initWithFrame:z]; static const struct { const char *id, *t; double w; int al; } co[] = { { "9", "", 24, 0 }, { "0", "Name", 126, 0 }, { "1", "Size", 74, 1 }, { "2", "Type", 160, 0 }, { "3", "Date", 128, 0 }, { "4", "Attr", 40, 0 } };
+    for (auto& c : co) { NSTableColumn* k = [[NSTableColumn alloc] initWithIdentifier:ns(c.id)]; [k setMinWidth:c.id[0] == '9' ? 24 : 36]; [k setWidth:c.w]; [k setEditable:NO]; [[k headerCell] setStringValue:ns(c.t)]; if (c.id[0] == '9') { [k setMaxWidth:24]; [k setDataCell:[[NSImageCell alloc] init]]; } else { id d = [k dataCell]; [d setFont:ui(12.5)]; [d setLineBreakMode:NSLineBreakByTruncatingTail]; if (c.al) { [d setAlignment:NSTextAlignmentRight]; [[k headerCell] setAlignment:NSTextAlignmentRight]; } } [table addTableColumn:k]; }
+    [table setRowHeight:20]; [table setUsesAlternatingRowBackgroundColors:YES]; [table setAllowsMultipleSelection:YES]; [table setAllowsColumnReordering:NO]; [table setColumnAutoresizingStyle:(NSTableViewColumnAutoresizingStyle)0]; [table setDataSource:(id)ctl]; [table setDelegate:(id)ctl]; [table setTarget:ctl]; [table setDoubleAction:@selector(open:)]; [table registerForDraggedTypes:[NSArray arrayWithObject:@"NSFilenamesPboardType"]]; [table setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO]; [table setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
+#ifndef GNUSTEP
+    if ([table respondsToSelector:@selector(setStyle:)]) [table setStyle:(NSTableViewStyle)4]; if ([win respondsToSelector:@selector(setTabbingMode:)]) [win setTabbingMode:(NSWindowTabbingMode)2];
+#endif
+    tableS = [[NSScrollView alloc] initWithFrame:z]; [tableS setHasVerticalScroller:YES]; [tableS setHasHorizontalScroller:YES]; [tableS setAutohidesScrollers:YES]; [tableS setBorderType:(NSBorderType)0]; [tableS setDocumentView:table];
+    tabs = [[NSSegmentedControl alloc] initWithFrame:z]; [tabs setSegmentCount:3]; int i = 0; for (auto s : { @"Preview", @"Hex", @"68000 code" }) { [tabs setLabel:s forSegment:i]; [tabs setWidth:90 forSegment:i++]; } [tabs setSelectedSegment:0]; [tabs setTarget:ctl]; [tabs setAction:@selector(tab:)]; playB = [[NSButton alloc] initWithFrame:z]; [playB setButtonType:(NSButtonType)7]; [playB setBezelStyle:(NSBezelStyle)1]; [playB setTitle:@"Play"]; [playB setTarget:ctl]; [playB setAction:@selector(play:)];
+    NSRect q = NSMakeRect(0, 0, 400, 400); textV = newText(q, &textS, false, true); codeV = newText(q, &codeS, false, false); hexV = newHex(q, &hexS); picV = [[PicView alloc] initWithFrame:q]; for (NSView* v : { (NSView*)bar, (NSView*)pathV, (NSView*)tableS, (NSView*)headV, (NSView*)tabs, (NSView*)textS, (NSView*)codeS, (NSView*)hexS, (NSView*)picV, (NSView*)statV, (NSView*)playB }) [root addSubview:v];
+    [root registerForDraggedTypes:[NSArray arrayWithObject:@"NSFilenamesPboardType"]]; [win setContentView:root]; layout(); if (![win setFrameAutosaveName:@"Main"]) [win center]; refresh();
+}
+int main(int, char**) { NSAutoreleasePool* p = [[NSAutoreleasePool alloc] init]; signal(SIGPIPE, SIG_IGN); [NSApplication sharedApplication];
+#ifndef GNUSTEP
+    [NSApp setActivationPolicy:(NSApplicationActivationPolicy)0];
+#endif
+    loadSettings(); cleanTemp(); ctl = [[Ctl alloc] init]; [NSApp setDelegate:(id)ctl]; [NSApp run]; [p release]; return 0; }

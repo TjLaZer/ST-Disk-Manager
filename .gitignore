@@ -1,0 +1,9 @@
+build/
+*.exe
+*.o
+*.d
+a.out
+.DS_Store
+tests/out/
+tests/t_disk
+tests/t_crunch
