@@ -1,6 +1,6 @@
 # ST Disk Manager
 
-View, edit and copy files on Atari ST `.ST` and `.MSA` disk images, on Windows
+Manage your Atari ST disk images on your modern computer.  View, edit and copy files on Atari ST `.ST` and `.MSA` disk images, on Windows
 and Mac.
 
 ST Disk Manager by TjLaZer 2026 - version 1.2
