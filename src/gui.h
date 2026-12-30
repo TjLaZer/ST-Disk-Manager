@@ -19,7 +19,7 @@
 #include "media.h"
 #include "resource.h"
 
-struct Settings { std::wstring hatari, steem, upx; bool useSteem = false, bak = true; int pack = 0; bool packAsk = true; /* pack: 0 none, 1 built-in, 2 UPX */ std::vector<std::wstring> recent; int split = 0; WINDOWPLACEMENT wp{}; };
+struct Settings { std::wstring hatari, steem, upx; bool useSteem = false, bak = true; int pack = 0; bool packAsk = true; /* pack: 0 none, 1 built-in, 2 UPX */ std::string flPort; int flDrive = -1; /* -1: not chosen yet */ int picAdd = 0; /* PC pictures: 0 ask, 1 convert, 2 as they are */ int picRes = 0, picFit = 0, picDit = 1, picFmt = 0; bool picSte = false; std::vector<std::wstring> recent; int split = 0; WINDOWPLACEMENT wp{}; };
 extern Settings S;
 extern HINSTANCE hInst;
 extern int dpi;
@@ -61,7 +61,13 @@ bool bootDlg(HWND h, Disk& d);                          // true if the disk was 
 bool reportDlg(HWND h, const std::wstring& title, const std::wstring& text, bool repair);
 bool undeleteDlg(HWND h, Disk& d, unsigned dir);
 bool pictureDlg(HWND h, const std::wstring& file, bool fromClipboard, std::string& name, Bytes& data);
+bool isPcPicture(const std::wstring& path);              // by its name
+bool fileToSt(const std::wstring& path, std::string& ext, Bytes& data);     // converts with the settings used last; false if unreadable
+int askPicture(HWND h, const std::wstring& path, bool more, std::string& name, Bytes& data);  // for a picture being added: 0 cancel, 1 converted, 2 as it is, 3 unreadable
 bool settingsDlg(HWND h);
+struct FloppyJob;
+bool floppyRun(HWND h, FloppyJob& j);                   // true once it has run
+bool floppySetup(HWND h);
 int pickDlg(HWND h, const std::vector<std::wstring>& items);
 bool attrDlg(HWND h, int st[3]);
 void aboutDlg(HWND h);
@@ -78,6 +84,6 @@ std::unique_ptr<Gdiplus::Bitmap> clipboardPicture(HWND h);
 bool savePng(const Pic& p, const std::wstring& path);
 
 // art.cpp
-enum Art { A_NEW, A_OPEN, A_SAVE, A_ADD, A_EXTRACT, A_FOLDER, A_DELETE, A_VIEW, A_EDIT, A_UNPACK, A_PICTURE, A_BOOT, A_CHECK, A_TEST, A_FILEPROG, A_FILEPIC, A_FILETEXT, A_FILESOUND, A_FILEARC, A_FILEDATA, A_UP, A_DISK, A_ADDDIR };
+enum Art { A_NEW, A_OPEN, A_SAVE, A_ADD, A_EXTRACT, A_FOLDER, A_DELETE, A_VIEW, A_EDIT, A_UNPACK, A_PICTURE, A_BOOT, A_CHECK, A_TEST, A_FILEPROG, A_FILEPIC, A_FILETEXT, A_FILESOUND, A_FILEARC, A_FILEDATA, A_UP, A_DISK, A_ADDDIR, A_FLOPPY };
 void drawArt(Gdiplus::Graphics& g, Art a, float x, float y, float size, bool enabled = true);
 Art artFor(Kind k);

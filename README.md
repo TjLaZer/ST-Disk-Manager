@@ -3,7 +3,7 @@
 Manage your Atari ST disk images on your modern computer.  View, edit and copy files on Atari ST `.ST` and `.MSA` disk images, on Windows
 and Mac.
 
-ST Disk Manager by TjLaZer 2026 - version 1.2
+ST Disk Manager by TjLaZer 2026 - version 1.4.1
 
 ![ST Disk Manager showing a Degas picture on an ST disk](docs/screenshot.png)
 
@@ -13,8 +13,8 @@ Ready-to-use packages are in [`release/`](release/):
 
 | File | For |
 |------|-----|
-| [`STDiskManager_v1.2_Windows_TjLaZer_2026.zip`](release/STDiskManager_v1.2_Windows_TjLaZer_2026.zip) | Windows 7 or newer. One EXE, nothing to install. |
-| [`STDiskManager_v1.2_Mac_TjLaZer_2026.zip`](release/STDiskManager_v1.2_Mac_TjLaZer_2026.zip) | Intel Macs with macOS 10.13 or newer, Apple Silicon Macs with macOS 11 or newer. |
+| [`STDiskManager_v1.4.1_Windows_TjLaZer_2026.zip`](release/STDiskManager_v1.4.1_Windows_TjLaZer_2026.zip) | Windows 7 or newer. One EXE, nothing to install. |
+| [`STDiskManager_v1.4.1_Mac_TjLaZer_2026.zip`](release/STDiskManager_v1.4.1_Mac_TjLaZer_2026.zip) | Intel Macs with macOS 10.13 or newer, Apple Silicon Macs with macOS 11 or newer. |
 
 The Mac app is not signed with a paid Apple certificate, so macOS stops it the
 first time. Right-click it and choose Open, or on macOS 15 and newer open it once
@@ -32,7 +32,10 @@ and then press Open Anyway in System Settings, Privacy & Security.
 - **Crunching:** a built-in packer makes smaller, self-unpacking programs, one at a
   time or as you add them. UPX works too, if you have it.
 - **Unpacking:** ZIP, LZH, Pack-Ice, JAM, Rob Northen, PowerPacker and others.
-- **Pictures:** crops and converts PC and Mac pictures to ST screens, with ST or STE colours.
+- **Real floppies:** reads and writes Atari ST disks with a Greaseweazle USB adapter, checks every
+  track it writes, and can write back only what changed.
+- **Pictures:** drop a JPG, PNG or other picture on the window to convert it to ST format,
+  with a preview, cropping, and ST or STE colours.
 - **Boot sector:** shows the boot code, and can install a boot message.
 - **Test:** starts the disk in Hatari, or in STEEM on Windows.
 
@@ -79,3 +82,5 @@ Uses [ancient](https://github.com/temisu/ancient) by Teemu Suutari,
 [lhasa](https://github.com/fragglet/lhasa) by Simon Howard and
 [miniz](https://github.com/richgel999/miniz) by Rich Geldreich. Their licences are in
 [`licences/`](licences/).
+
+The Greaseweazle support follows Keir Fraser's public domain [host tools](https://github.com/keirf/greaseweazle).

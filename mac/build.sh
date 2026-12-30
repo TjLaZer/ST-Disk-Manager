@@ -3,7 +3,7 @@
 # On a Mac with Xcode's tools, "./build.sh native" uses Apple's own headers and tools instead.
 set -e; cd "$(dirname "$0")"; T=../third_party; B=${B:-/tmp/stdm_mac}; APP="$B/ST Disk Manager.app"; mkdir -p $B
 INC="-I$T/ancient/api -I$T/ancient/api/ancient -I$T/ancient/src -I$T/miniz -I$T/lhasa/public -I$T/lhasa"
-CPP="$(ls ../src/{disk,disasm,media,pack,crunch}.cpp $T/ancient/src/*.cpp $T/ancient/src/common/*.cpp)"; C="$(ls $T/miniz/*.c $T/lhasa/*.c | grep -vE 'lh_new_decoder|tree_decode|bit_stream_reader|pma_common')"
+CPP="$(ls ../src/{disk,disasm,media,pack,crunch,floppy}.cpp $T/ancient/src/*.cpp $T/ancient/src/common/*.cpp)"; C="$(ls $T/miniz/*.c $T/lhasa/*.c | grep -vE 'lh_new_decoder|tree_decode|bit_stream_reader|pma_common')"
 FW="-framework AppKit -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework ImageIO -lobjc"; BIN=""
 for a in x86_64 arm64; do
   O=$B/$a; mkdir -p $O; [ $a = arm64 ] && V=11.0 || V=10.13

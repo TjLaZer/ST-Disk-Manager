@@ -8,7 +8,7 @@ CXXFLAGS = -std=c++20 $(COMMON)
 LIBSRC = $(wildcard $(T)/ancient/src/*.cpp $(T)/ancient/src/common/*.cpp)
 # lhasa includes its decoder templates itself
 LHA = $(filter-out %/lh_new_decoder.c %/tree_decode.c %/bit_stream_reader.c %/pma_common.c,$(wildcard $(T)/lhasa/*.c))
-ENG = src/disk.cpp src/disasm.cpp src/media.cpp src/pack.cpp src/crunch.cpp
+ENG = src/disk.cpp src/disasm.cpp src/media.cpp src/pack.cpp src/crunch.cpp src/floppy.cpp
 GUI = src/gui.cpp src/dialogs.cpp src/art.cpp
 o = $(patsubst %,$(B)/%.o,$(1))
 ENGINE = $(call o,$(ENG) $(LIBSRC) $(LHA) $(wildcard $(T)/miniz/*.c))

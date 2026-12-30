@@ -28,6 +28,7 @@ int alertBox(const std::string& m, std::vector<std::string> b) {
 void errorBox(const std::string& m) { alertBox(m, { "OK" }); }
 #define FILES @"NSFilenamesPboardType"
 void put(NSPasteboard* pb, const std::vector<std::string>& v) { NSMutableArray* a = [NSMutableArray array]; for (auto& s : v) [a addObject:ns(s)]; [pb declareTypes:[NSArray arrayWithObject:FILES] owner:nil]; [pb setPropertyList:a forType:FILES]; }
+NSArray* dropTypes() { return [NSArray arrayWithObjects:FILES, @"public.png", @"public.tiff", @"NSTIFFPboardType", @"public.jpeg", nil]; }
 std::vector<std::string> dropped(NSPasteboard* pb) { std::vector<std::string> r; id a = [pb propertyListForType:FILES]; if (a && [a isKindOfClass:[NSArray class]]) for (NSUInteger i = 0; i < [a count]; i++) r.push_back(us([a objectAtIndex:i])); return r; }
 static NSArray* typeList(const std::vector<std::string>& t) { NSMutableArray* a = [NSMutableArray array]; for (auto& s : t) [a addObject:ns(s)]; return a; }
 #ifdef GNUSTEP      // test builds take the next panel answer from a file
@@ -48,6 +49,13 @@ std::string saveFile(const std::string& title, const std::string& name, const st
 
 @implementation Flip
 - (BOOL)isFlipped { return YES; }
+- (NSDragOperation)draggingEntered:(id)i { return onBoard && [[i draggingPasteboard] availableTypeFromArray:dropTypes()] ? NSDragOperationCopy : NSDragOperationNone; }
+- (NSDragOperation)draggingUpdated:(id)i { return [self draggingEntered:i]; }
+- (BOOL)performDragOperation:(id)i { Fn f = onBoard ? (*onBoard)([i draggingPasteboard]) : nullptr; if (!f) return NO; [self later:f]; return YES; }
+- (void)later:(Fn)f { delete wait; wait = new Fn(f); [self performSelector:@selector(now:) withObject:nil afterDelay:0 inModes:[NSArray arrayWithObjects:NSDefaultRunLoopMode, NSModalPanelRunLoopMode, nil]]; }     // the drag has to finish first
+- (void)every:(Fn)f { delete tick; tick = new Fn(f); [self again:nil]; }        // ten times a second, also in a modal window
+- (void)again:(id)x { if (!tick) return; Fn f = *tick; f(); if (tick) [self performSelector:@selector(again:) withObject:nil afterDelay:0.1 inModes:[NSArray arrayWithObjects:NSDefaultRunLoopMode, NSModalPanelRunLoopMode, nil]]; }
+- (void)now:(id)x { if (!wait) return; Fn f = *wait; delete wait; wait = nullptr; [(id)NSApp activateIgnoringOtherApps:YES]; f(); }
 - (void)resizeSubviewsWithOldSize:(NSSize)s { if (onLayout) (*onLayout)(); else [super resizeSubviewsWithOldSize:s]; }
 @end
 @implementation Fire
@@ -68,7 +76,7 @@ Dlg::Dlg(const std::string& t, double w, double h, bool rs) : W(w), H(h) {
     win = [[Pan alloc] initWithContentRect:NSMakeRect(0, 0, w, h) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | (rs ? NSWindowStyleMaskResizable : 0) backing:NSBackingStoreBuffered defer:NO]; [win setReleasedWhenClosed:NO]; [win setTitle:ns(t)];
     v = [[Flip alloc] initWithFrame:NSMakeRect(0, 0, w, h)]; f = [[Fire alloc] init]; f->onClose = new Fn([this] { end(0); }); [win setContentView:v]; [win setDelegate:(id)f]; if (rs) [win setMinSize:NSMakeSize(420, 260)];
 }
-Dlg::~Dlg() { [win setDelegate:nil]; [win orderOut:nil]; f->fns->clear(); f->onText = f->onClose = nullptr; v->onLayout = nullptr; [win performSelector:@selector(release) withObject:nil afterDelay:0.5]; }
+Dlg::~Dlg() { [win setDelegate:nil]; [win orderOut:nil]; f->fns->clear(); f->onText = f->onClose = nullptr; v->onLayout = nullptr; v->onBoard = nullptr; delete v->wait; v->wait = nullptr; delete v->tick; v->tick = nullptr; [win performSelector:@selector(release) withObject:nil afterDelay:0.5]; }
 int Dlg::tagFor(Fn fn) { f->fns->push_back(fn); return (int)f->fns->size() - 1; }
 NSTextField* Dlg::label(double x, double y, double w, double h, const std::string& s, bool sm) { NSTextField* t = [[NSTextField alloc] initWithFrame:NSMakeRect(x, y, w, h)]; [t setEditable:NO]; [t setSelectable:NO]; [t setBordered:NO]; [t setBezeled:NO]; [t setDrawsBackground:NO]; [t setFont:ui(sm ? 11 : 13)]; [[t cell] setWraps:YES]; [t setStringValue:ns(s)]; [v addSubview:t]; return t; }
 NSTextField* Dlg::edit(double x, double y, double w, const std::string& s, Fn onReturn) { NSTextField* t = [[NSTextField alloc] initWithFrame:NSMakeRect(x, y, w, 22)]; if (onReturn) { [t setTarget:f]; [t setAction:@selector(fire:)]; [t setTag:tagFor(onReturn)]; [[t cell] setSendsActionOnEndEditing:NO]; } [t setFont:ui(13)]; [[t cell] setScrollable:YES]; [t setStringValue:ns(s)]; [t setDelegate:(id)f]; [v addSubview:t]; return t; }
@@ -83,7 +91,7 @@ NSButton* Dlg::button(double x, double y, double w, const std::string& s, Fn fn,
 NSButton* Dlg::ok(const std::string& s, Fn fn) { return button(W - 122, H - 42, 114, s, fn ? fn : Fn([this] { end(1); }), "\r"); }
 NSButton* Dlg::cancel(const std::string& s) { return button(W - 226, H - 42, 104, s, [this] { end(0); }, "\033"); }
 NSSlider* Dlg::slider(double x, double y, double w, Fn fn) { NSSlider* s = [[NSSlider alloc] initWithFrame:NSMakeRect(x, y, w, 22)]; [s setMinValue:0]; [s setMaxValue:100]; [s setDoubleValue:50]; [s setContinuous:YES]; [s setTarget:f]; [s setAction:@selector(fire:)]; [s setTag:tagFor(fn)]; [v addSubview:s]; return s; }
-void Dlg::end(int r) { if (closed) return; closed = true; result = r; [NSApp stopModalWithCode:r]; }
+void Dlg::end(int r) { if (closed) return; closed = true; result = r; [NSApp stopModalWithCode:r]; [NSApp postEvent:[NSEvent otherEventWithType:(NSEventType)15 location:NSMakePoint(0, 0) modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES]; }        // the event wakes the modal loop when nothing was clicked
 int Dlg::run(NSView* focus) { [win center]; if (focus) { [win setInitialFirstResponder:focus]; } [win makeKeyAndOrderFront:nil]; if (focus) [win makeFirstResponder:focus]; closed = false; [NSApp runModalForWindow:win]; [win orderOut:nil]; return result; }
 
 // ------------------------------------------------------------ pictures

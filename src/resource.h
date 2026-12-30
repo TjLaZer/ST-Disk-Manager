@@ -17,6 +17,8 @@
 #define IDD_AUTORUN 111
 #define IDD_CONFLICT 112
 #define IDD_PACK 113
+#define IDD_FLOPPY 114
+#define IDD_FLSETUP 115
 #define IDC_A 1001
 #define IDC_B 1002
 #define IDC_C 1003
@@ -31,6 +33,8 @@
 #define IDC_L 1012
 #define IDC_M 1013
 #define IDC_N 1014
+#define IDC_O 1015
+#define IDC_P 1016
 #define CM_NEW 2001
 #define CM_OPEN 2002
 #define CM_SAVE 2003
@@ -69,6 +73,15 @@
 #define CM_PK_UPX 2062
 #define CM_PK_NEVER 2063
 #define CM_DISASM 2064
+#define CM_PI_ASK 2070
+#define CM_PI_ALWAYS 2071
+#define CM_PI_NEVER 2072
+#define CM_FLOPPY 2080
+#define CM_FL_READ 2081
+#define CM_FL_UPDATE 2082
+#define CM_FL_WRITE 2083
+#define CM_FL_REPORT 2084
+#define CM_FL_SETUP 2085
 #define CM_BOOT 2040
 #define CM_CHECK 2041
 #define CM_LABEL 2042

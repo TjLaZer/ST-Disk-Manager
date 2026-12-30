@@ -1,13 +1,15 @@
 // Dialogs, editors and viewers - by TjLaZer 2026
 #include "gui.h"
 #include "disasm.h"
+#include "floppy.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <wincodec.h>
 using namespace Gdiplus;
 
 static std::wstring getText(HWND h, int id) { HWND c = id ? GetDlgItem(h, id) : h; int n = GetWindowTextLengthW(c); std::wstring s(n + 1, 0); s.resize(GetWindowTextW(c, &s[0], n + 1)); return s; }
-static void setText(HWND h, int id, const std::wstring& s) { SetDlgItemTextW(h, id, s.c_str()); }
+static void setText(HWND h, int id, const std::wstring& s) { if (id) SetDlgItemTextW(h, id, s.c_str()); else SetWindowTextW(h, s.c_str()); }
 static int comboSel(HWND h, int id) { return (int)SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0); }
 static void comboAdd(HWND h, int id, const wchar_t* s) { SendDlgItemMessageW(h, id, CB_ADDSTRING, 0, (LPARAM)s); }
 static void comboSet(HWND h, int id, int i) { SendDlgItemMessageW(h, id, CB_SETCURSEL, i, 0); }
@@ -410,30 +412,63 @@ std::unique_ptr<Bitmap> clipboardPicture(HWND h) {
     if (HBITMAP b = (HBITMAP)GetClipboardData(CF_BITMAP)) { Bitmap t(b, nullptr); if (t.GetLastStatus() == Ok) r.reset(t.Clone(0, 0, t.GetWidth(), t.GetHeight(), PixelFormat32bppRGB)); }
     CloseClipboard(); return r;
 }
-struct PicD { std::wstring file; bool clip; std::string* name; Bytes* data; std::unique_ptr<Bitmap> src; RectF crop{ 0, 0, 1, 1 }; bool drag = false; PointF a; StPic st; Pic view; HBITMAP bmp = nullptr; HWND h; };
+struct FileDrop : IDropTarget {      // hands the first dropped file to the window as WM_APP + 5
+    HWND h; bool ok = false; FORMATETC f{ CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL }; FileDrop(HWND w) : h(w) {} virtual ~FileDrop() {}
+    STDMETHODIMP QueryInterface(REFIID i, void** p) override { if (i == IID_IUnknown || i == IID_IDropTarget) { *p = this; return S_OK; } *p = nullptr; return E_NOINTERFACE; } STDMETHODIMP_(ULONG) AddRef() override { return 1; } STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP DragEnter(IDataObject* d, DWORD k, POINTL p, DWORD* e) override { ok = d->QueryGetData(&f) == S_OK && IsWindowEnabled(h); return DragOver(k, p, e); } STDMETHODIMP DragOver(DWORD, POINTL, DWORD* e) override { *e = ok ? DROPEFFECT_COPY : DROPEFFECT_NONE; return S_OK; } STDMETHODIMP DragLeave() override { return S_OK; }
+    STDMETHODIMP Drop(IDataObject* d, DWORD, POINTL, DWORD* e) override { *e = DROPEFFECT_NONE; STGMEDIUM m; if (!ok || FAILED(d->GetData(&f, &m))) return S_OK; HDROP q = (HDROP)m.hGlobal; auto* s = new std::wstring(DragQueryFileW(q, 0, nullptr, 0) + 1, 0); s->resize(DragQueryFileW(q, 0, &(*s)[0], (UINT)s->size())); ReleaseStgMedium(&m); *e = DROPEFFECT_COPY; PostMessageW(h, WM_APP + 5, 0, (LPARAM)s); return S_OK; }
+};
+struct PicD { std::wstring file; bool clip; std::string* name; Bytes* data; std::unique_ptr<Bitmap> src; RectF crop{ 0, 0, 1, 1 }; bool drag = false; PointF a; StPic st; Pic view; HBITMAP bmp = nullptr; HWND h; std::unique_ptr<FileDrop> drop; bool asking = false, more = false; };
 static RectF srcRect(PicD* d, RECT r) { float W = r.right, H = r.bottom, w = d->src->GetWidth(), h = d->src->GetHeight(), s = std::min(W / w, H / h); return RectF((W - w * s) / 2, (H - h * s) / 2, w * s, h * s); }
-static void picConvert(PicD* d) {
-    HWND h = d->h; EnableWindow(GetDlgItem(h, IDOK), d->src != nullptr); if (!d->src) return;
-    ConvertOpts o; o.res = comboSel(h, IDC_C); o.dither = comboSel(h, IDC_E); o.ste = checked(h, IDC_F); o.bright = (int)SendDlgItemMessageW(h, IDC_G, TBM_GETPOS, 0, 0) - 50; o.contrast = (int)SendDlgItemMessageW(h, IDC_H, TBM_GETPOS, 0, 0) - 50;
-    int w = o.res ? 640 : 320, ht = o.res == 2 ? 400 : 200, fit = comboSel(h, IDC_D); float iw = d->src->GetWidth(), ih = d->src->GetHeight(), cx = d->crop.X * iw, cy = d->crop.Y * ih, cw = std::max(1.f, d->crop.Width * iw), ch = std::max(1.f, d->crop.Height * ih);
+static StPic stFrom(Bitmap& src, RectF crop, const ConvertOpts& o, int fit) {
+    int w = o.res ? 640 : 320, ht = o.res == 2 ? 400 : 200; float iw = src.GetWidth(), ih = src.GetHeight(), cx = crop.X * iw, cy = crop.Y * ih, cw = std::max(1.f, crop.Width * iw), ch = std::max(1.f, crop.Height * ih);
     float lw = 320, lh = 200; RectF dst(0, 0, lw, lh);
     if (fit == 0) { float s = std::min(lw / cw, lh / ch); dst = RectF((lw - cw * s) / 2, (lh - ch * s) / 2, cw * s, ch * s); }
     if (fit == 1) { float s = std::max(lw / cw, lh / ch), vw = lw / s, vh = lh / s; cx += (cw - vw) / 2; cy += (ch - vh) / 2; cw = vw; ch = vh; }
     dst.X *= w / lw; dst.Width *= w / lw; dst.Y *= ht / lh; dst.Height *= ht / lh;
-    Bitmap b(w, ht, PixelFormat32bppRGB); { Graphics g(&b); g.Clear(Color(0, 0, 0)); g.SetInterpolationMode(iw <= w && ih <= ht && cw * 2 <= w ? InterpolationModeNearestNeighbor : InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(PixelOffsetModeHalf); ImageAttributes at; at.SetWrapMode(WrapModeTileFlipXY); g.DrawImage(d->src.get(), dst, cx, cy, cw, ch, UnitPixel, &at); }
+    Bitmap b(w, ht, PixelFormat32bppRGB); { Graphics g(&b); g.Clear(Color(0, 0, 0)); g.SetInterpolationMode(iw <= w && ih <= ht && cw * 2 <= w ? InterpolationModeNearestNeighbor : InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(PixelOffsetModeHalf); ImageAttributes at; at.SetWrapMode(WrapModeTileFlipXY); g.DrawImage(&src, dst, cx, cy, cw, ch, UnitPixel, &at); }
     std::vector<uint32_t> px(w * ht); BitmapData bd; Rect r(0, 0, w, ht); b.LockBits(&r, ImageLockModeRead, PixelFormat32bppRGB, &bd); for (int y = 0; y < ht; y++) memcpy(&px[y * w], (uint8_t*)bd.Scan0 + y * bd.Stride, w * 4); b.UnlockBits(&bd); for (auto& c : px) c &= 0xFFFFFF;
-    d->st = convertToSt(px, o); d->view = renderSt(d->st.screen.data(), d->st.pal, o.res, ""); if (d->bmp) DeleteObject(d->bmp); d->bmp = picBitmap(d->view); InvalidateRect(GetDlgItem(h, IDC_B), nullptr, FALSE);
+    return convertToSt(px, o);
 }
-static std::string picExt(HWND h) { int f = comboSel(h, IDC_I), r = comboSel(h, IDC_C); return f == 2 ? "NEO" : (f ? "PC" : "PI") + std::to_string(r + 1); }
-static void picLoad(PicD* d, const std::wstring& f) {
-    std::unique_ptr<Bitmap> b;
-    try { // read through memory so the file is not kept locked; ST pictures work as a source too
-        Bytes by = readFile(f); std::string x = extOf(upper(narrow(f))); Pic p = loadPicture(by, x);
-        if (p.ok()) { b.reset(new Bitmap(p.w, p.h * p.ay, PixelFormat32bppRGB)); BitmapData bd; Rect r(0, 0, p.w, p.h * p.ay); b->LockBits(&r, ImageLockModeWrite, PixelFormat32bppRGB, &bd); for (int y = 0; y < p.h * p.ay; y++) memcpy((uint8_t*)bd.Scan0 + y * bd.Stride, &p.rgb[(size_t)(y / p.ay) * p.w], p.w * 4); b->UnlockBits(&bd); }
-        else { Bitmap t(f.c_str()); if (t.GetLastStatus() == Ok && t.GetWidth()) { b.reset(new Bitmap(t.GetWidth(), t.GetHeight(), PixelFormat32bppRGB)); Graphics g(b.get()); g.Clear(Color(255, 255, 255)); g.DrawImage(&t, 0, 0, t.GetWidth(), t.GetHeight()); } }
-    } catch (Err& e) { errorBox(d->h, e.what()); return; }
-    if (!b) { errorBox(d->h, "This picture could not be read. PNG, JPG, BMP, GIF, TIFF and Atari ST pictures work."); return; }
+static void picConvert(PicD* d) {
+    HWND h = d->h; EnableWindow(GetDlgItem(h, IDOK), d->src != nullptr); if (!d->src) return;
+    ConvertOpts o; o.res = comboSel(h, IDC_C); o.dither = comboSel(h, IDC_E); o.ste = checked(h, IDC_F); o.bright = (int)SendDlgItemMessageW(h, IDC_G, TBM_GETPOS, 0, 0) - 50; o.contrast = (int)SendDlgItemMessageW(h, IDC_H, TBM_GETPOS, 0, 0) - 50;
+    d->st = stFrom(*d->src, d->crop, o, comboSel(h, IDC_D)); d->view = renderSt(d->st.screen.data(), d->st.pal, o.res, ""); if (d->bmp) DeleteObject(d->bmp); d->bmp = picBitmap(d->view); InvalidateRect(GetDlgItem(h, IDC_B), nullptr, FALSE);
+}
+static std::string picExtOf(int f, int r) { return f == 2 ? "NEO" : (f ? "PC" : "PI") + std::to_string(r + 1); }
+static Bytes picSave(const StPic& p, int f) { return f == 2 ? saveNeo(p) : f ? saveDegasPacked(p) : saveDegas(p); }
+static std::string picExt(HWND h) { return picExtOf(comboSel(h, IDC_I), comboSel(h, IDC_C)); }
+static std::unique_ptr<Bitmap> onWhite(Bitmap& t) { std::unique_ptr<Bitmap> b(new Bitmap(t.GetWidth(), t.GetHeight(), PixelFormat32bppRGB)); Graphics g(b.get()); g.Clear(Color(255, 255, 255)); g.DrawImage(&t, 0, 0, t.GetWidth(), t.GetHeight()); return b; }
+static void turn(Bitmap& t, const Bytes& b) {       // phone photos (JPG) say which way up they are
+    static const RotateFlipType T[] = { RotateNoneFlipX, Rotate180FlipNone, Rotate180FlipX, Rotate90FlipX, Rotate90FlipNone, Rotate270FlipX, Rotate270FlipNone };
+    for (size_t p = 2; p + 4 < b.size() && b[0] == 0xFF && b[1] == 0xD8 && b[p] == 0xFF && b[p + 1] != 0xDA; p += 2 + be16(&b[p + 2])) {
+        if (b[p + 1] != 0xE1 || p + 18 > b.size() || memcmp(&b[p + 4], "Exif\0", 6)) continue; size_t q = p + 10; bool le = b[q] == 'I'; auto w = [&](size_t o) { return o + 2 > b.size() ? 0u : le ? b[o] | b[o + 1] << 8 : (unsigned)be16(&b[o]); };
+        size_t d = q + (le ? w(q + 4) | (size_t)w(q + 6) << 16 : (size_t)w(q + 4) << 16 | w(q + 6)); if (d >= b.size()) return; unsigned n = w(d); for (unsigned i = 0; i < n && i < 200; i++) if (w(d + 2 + i * 12) == 0x112) { unsigned o = w(d + 10 + i * 12); if (o >= 2 && o <= 8) t.RotateFlip(T[o - 2]); return; } return;
+    }
+}
+static std::unique_ptr<Bitmap> wicPicture(const std::wstring& f) {      // WEBP and HEIC, where Windows has the codec
+    std::unique_ptr<Bitmap> r; IWICImagingFactory* k = nullptr; IWICBitmapDecoder* d = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* c = nullptr; UINT w = 0, h = 0;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_IWICImagingFactory, (void**)&k)) && SUCCEEDED(k->CreateDecoderFromFilename(f.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &d)) && SUCCEEDED(d->GetFrame(0, &fr)) && SUCCEEDED(k->CreateFormatConverter(&c)) && SUCCEEDED(c->Initialize(fr, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) && SUCCEEDED(c->GetSize(&w, &h)) && w && h && (uint64_t)w * h < 120000000) {
+        Bitmap t(w, h, PixelFormat32bppARGB); BitmapData bd; Rect q(0, 0, w, h); if (t.LockBits(&q, ImageLockModeWrite, PixelFormat32bppARGB, &bd) == Ok) { bool ok = SUCCEEDED(c->CopyPixels(nullptr, bd.Stride, bd.Stride * h, (BYTE*)bd.Scan0)); t.UnlockBits(&bd); if (ok) r = onWhite(t); } }
+    if (c) c->Release(); if (fr) fr->Release(); if (d) d->Release(); if (k) k->Release(); return r;
+}
+static std::unique_ptr<Bitmap> readPicture(const std::wstring& f) {     // ST pictures work as a source too
+    std::unique_ptr<Bitmap> b; Bytes by = readFile(f); std::string x = extOf(upper(narrow(f))); Pic p = loadPicture(by, x);
+    if (p.ok()) { b.reset(new Bitmap(p.w, p.h * p.ay, PixelFormat32bppRGB)); BitmapData bd; Rect r(0, 0, p.w, p.h * p.ay); b->LockBits(&r, ImageLockModeWrite, PixelFormat32bppRGB, &bd); for (int y = 0; y < p.h * p.ay; y++) memcpy((uint8_t*)bd.Scan0 + y * bd.Stride, &p.rgb[(size_t)(y / p.ay) * p.w], p.w * 4); b->UnlockBits(&bd); return b; }
+    { Bitmap t(f.c_str()); if (t.GetLastStatus() == Ok && t.GetWidth()) { auto o = onWhite(t); turn(*o, by); return o; } } return wicPicture(f);
+}
+static void picTake(PicD* d, std::unique_ptr<Bitmap>& b, const std::wstring& f) {
     d->src = std::move(b); d->crop = RectF(0, 0, 1, 1); size_t s = f.find_last_of(L"\\/"); std::string n = cleanName(wSt(s == std::wstring::npos ? f : f.substr(s + 1))); setText(d->h, IDC_J, stW(n.substr(0, n.find('.')))); InvalidateRect(GetDlgItem(d->h, IDC_A), nullptr, FALSE); picConvert(d);
+}
+static void picLoad(PicD* d, const std::wstring& f) {
+    std::unique_ptr<Bitmap> b; try { b = readPicture(f); } catch (Err& e) { errorBox(d->h, e.what()); return; }
+    if (!b) { errorBox(d->h, "This picture could not be read. PNG, JPG, BMP, GIF, TIFF and Atari ST pictures work."); return; }
+    picTake(d, b, f); if (d->asking) setText(d->h, 0, L"Convert picture to ST format - " + f.substr(f.find_last_of(L"\\/") + 1));
+}
+bool isPcPicture(const std::wstring& p) { std::string x = extOf(upper(narrow(p))); for (auto k : { "JPG", "JPEG", "JPE", "JFIF", "PNG", "BMP", "GIF", "TIF", "TIFF", "WEBP", "HEIC", "HEIF" }) if (x == k) return true; return false; }
+bool fileToSt(const std::wstring& f, std::string& ext, Bytes& out) { auto b = readPicture(f); if (!b) return false; ConvertOpts o; o.res = S.picRes; o.dither = S.picDit; o.ste = S.picSte; out = picSave(stFrom(*b, RectF(0, 0, 1, 1), o, S.picFit), S.picFmt); ext = picExtOf(S.picFmt, S.picRes); return true; }
+static void picCombos(HWND h, int res, int fit, int form) {
+    for (auto s : { L"Low: 320 x 200, 16 colours", L"Medium: 640 x 200, 4 colours", L"High: 640 x 400, mono" }) comboAdd(h, res, s); for (auto s : { L"Fit all of it", L"Fill the screen", L"Stretch" }) comboAdd(h, fit, s); for (auto s : { L"Degas", L"Degas packed", L"NEOchrome" }) comboAdd(h, form, s); comboSet(h, res, S.picRes); comboSet(h, fit, S.picFit); comboSet(h, form, S.picFmt);
 }
 static LRESULT CALLBACK cropProc(HWND c, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
     PicD* d = (PicD*)ref; RECT r; GetClientRect(c, &r);
@@ -447,36 +482,46 @@ static LRESULT CALLBACK cropProc(HWND c, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
     return DefSubclassProc(c, m, w, l);
 }
 static INT_PTR CALLBACK picProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    PicD* d = self<PicD>(h, m, l); static int lres, lfit, ldit = 1, lfmt; static bool lste;
+    PicD* d = self<PicD>(h, m, l);
     switch (m) {
     case WM_INITDIALOG: {
-        d->h = h; for (auto s : { L"Low: 320 x 200, 16 colours", L"Medium: 640 x 200, 4 colours", L"High: 640 x 400, mono" }) comboAdd(h, IDC_C, s); for (auto s : { L"Fit all of it", L"Fill the screen", L"Stretch" }) comboAdd(h, IDC_D, s); for (auto s : { L"None", L"Smooth (Floyd-Steinberg)", L"Pattern" }) comboAdd(h, IDC_E, s); for (auto s : { L"Degas", L"Degas packed", L"NEOchrome" }) comboAdd(h, IDC_I, s);
-        comboSet(h, IDC_C, lres); comboSet(h, IDC_D, lfit); comboSet(h, IDC_E, ldit); comboSet(h, IDC_I, lfmt); CheckDlgButton(h, IDC_F, lste); EnableWindow(GetDlgItem(h, IDC_F), lres != 2);
+        d->h = h; d->drop.reset(new FileDrop(h)); RegisterDragDrop(h, d->drop.get()); picCombos(h, IDC_C, IDC_D, IDC_I); for (auto s : { L"None", L"Smooth (Floyd-Steinberg)", L"Pattern" }) comboAdd(h, IDC_E, s); comboSet(h, IDC_E, S.picDit); CheckDlgButton(h, IDC_F, S.picSte); EnableWindow(GetDlgItem(h, IDC_F), S.picRes != 2);
         for (int i : { IDC_G, IDC_H }) { SendDlgItemMessageW(h, i, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100)); SendDlgItemMessageW(h, i, TBM_SETPOS, TRUE, 50); } SendDlgItemMessageW(h, IDC_J, EM_SETLIMITTEXT, 8, 0); setText(h, IDC_J, L"PICTURE"); setText(h, IDC_K, wide("." + picExt(h))); SetWindowSubclass(GetDlgItem(h, IDC_A), cropProc, 1, (DWORD_PTR)d);
         if (d->clip) d->src = clipboardPicture(h);
+        if (d->asking) {
+            setText(h, 0, L"Convert picture to ST format - " + d->file.substr(d->file.find_last_of(L"\\/") + 1)); for (int i : { IDC_L, IDC_M }) ShowWindow(GetDlgItem(h, i), SW_HIDE); for (int i : { IDC_N, IDC_O }) ShowWindow(GetDlgItem(h, i), SW_SHOW);
+            if (d->more) { ShowWindow(GetDlgItem(h, IDC_P), SW_SHOW); } std::unique_ptr<Bitmap> b = std::move(d->src); picTake(d, b, d->file); SetFocus(GetDlgItem(h, IDOK)); return FALSE;
+        }
         if (!d->file.empty()) picLoad(d, d->file); else picConvert(d);
         return TRUE;
     }
     case WM_DRAWITEM: {
         auto* i = (DRAWITEMSTRUCT*)l; RECT r = i->rcItem; if (i->CtlID == IDC_B) { paintPic(i->hDC, r, d->view, d->bmp, RGB(24, 26, 30), false); return TRUE; }
-        Bitmap buf(r.right, r.bottom); { Graphics g(&buf); g.Clear(Color(24, 26, 30)); if (d->src) { RectF q = srcRect(d, r); g.SetInterpolationMode(InterpolationModeBilinear); g.DrawImage(d->src.get(), q); if (d->crop.Width < 1 || d->crop.Height < 1) { RectF k(q.X + d->crop.X * q.Width, q.Y + d->crop.Y * q.Height, d->crop.Width * q.Width, d->crop.Height * q.Height); Region rg(q); rg.Exclude(k); SolidBrush s(Color(140, 0, 0, 0)); g.FillRegion(&s, &rg); Pen p(Color(255, 210, 63), 1.5f); g.DrawRectangle(&p, k.X, k.Y, k.Width - 1, k.Height - 1); } } else { Font f(i->hDC, uiFont); SolidBrush s(Color(170, 178, 186)); StringFormat c; c.SetAlignment(StringAlignmentCenter); c.SetLineAlignment(StringAlignmentCenter); g.DrawString(L"Load or paste a picture", -1, &f, RectF(0, 0, r.right, r.bottom), &c, &s); } }
+        Bitmap buf(r.right, r.bottom); { Graphics g(&buf); g.Clear(Color(24, 26, 30)); if (d->src) { RectF q = srcRect(d, r); g.SetInterpolationMode(InterpolationModeBilinear); g.DrawImage(d->src.get(), q); if (d->crop.Width < 1 || d->crop.Height < 1) { RectF k(q.X + d->crop.X * q.Width, q.Y + d->crop.Y * q.Height, d->crop.Width * q.Width, d->crop.Height * q.Height); Region rg(q); rg.Exclude(k); SolidBrush s(Color(140, 0, 0, 0)); g.FillRegion(&s, &rg); Pen p(Color(255, 210, 63), 1.5f); g.DrawRectangle(&p, k.X, k.Y, k.Width - 1, k.Height - 1); } } else { Font f(i->hDC, uiFont); SolidBrush s(Color(170, 178, 186)); StringFormat c; c.SetAlignment(StringAlignmentCenter); c.SetLineAlignment(StringAlignmentCenter); g.DrawString(L"Drop a picture here, or load or paste one", -1, &f, RectF(0, 0, r.right, r.bottom), &c, &s); } }
         Graphics o(i->hDC); o.DrawImage(&buf, 0, 0); return TRUE;
     }
+    case WM_APP + 5: { std::unique_ptr<std::wstring> f((std::wstring*)l); SetForegroundWindow(h); if (!f->empty()) picLoad(d, *f); return TRUE; }
     case WM_HSCROLL: SetTimer(h, 1, 120, nullptr); return TRUE;
     case WM_TIMER: KillTimer(h, 1); picConvert(d); return TRUE;
     case WM_COMMAND:
         switch (LOWORD(w)) {
         case IDC_C: case IDC_D: case IDC_E: case IDC_I: if (HIWORD(w) == CBN_SELCHANGE) { EnableWindow(GetDlgItem(h, IDC_F), comboSel(h, IDC_C) != 2); setText(h, IDC_K, wide("." + picExt(h))); if (LOWORD(w) != IDC_I) picConvert(d); } break;
         case IDC_F: picConvert(d); break;
-        case IDC_L: { std::vector<std::wstring> f; if (openDlg(h, L"Load picture", L"Pictures\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.pi1;*.pi2;*.pi3;*.pc1;*.pc2;*.pc3;*.neo;*.iff;*.spu;*.spc;*.tny;*.img\0All files\0*.*\0", f, false)) picLoad(d, f[0]); break; }
+        case IDC_L: { std::vector<std::wstring> f; if (openDlg(h, L"Load picture", L"Pictures\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.pi1;*.pi2;*.pi3;*.pc1;*.pc2;*.pc3;*.neo;*.iff;*.spu;*.spc;*.tny;*.img\0All files\0*.*\0", f, false)) picLoad(d, f[0]); break; }
         case IDC_M: { auto b = clipboardPicture(h); if (!b) { errorBox(h, "There is no picture on the clipboard."); break; } d->src = std::move(b); d->crop = RectF(0, 0, 1, 1); InvalidateRect(GetDlgItem(h, IDC_A), nullptr, FALSE); picConvert(d); break; }
-        case IDOK: { std::string n = upper(wSt(getText(h, IDC_J))) + "." + picExt(h); if (!validName(n)) { errorBox(h, "Type a name of 1 to 8 letters or numbers."); break; } int f = comboSel(h, IDC_I); *d->data = f == 2 ? saveNeo(d->st) : f ? saveDegasPacked(d->st) : saveDegas(d->st); *d->name = n; lres = comboSel(h, IDC_C); lfit = comboSel(h, IDC_D); ldit = comboSel(h, IDC_E); lfmt = f; lste = checked(h, IDC_F); EndDialog(h, 1); break; }
+        case IDOK: { std::string n = upper(wSt(getText(h, IDC_J))) + "." + picExt(h); if (!validName(n)) { errorBox(h, "Type a name of 1 to 8 letters or numbers."); break; } int f = comboSel(h, IDC_I); *d->data = picSave(d->st, f); *d->name = n; S.picRes = comboSel(h, IDC_C); S.picFit = comboSel(h, IDC_D); S.picDit = comboSel(h, IDC_E); S.picFmt = f; S.picSte = checked(h, IDC_F); if (d->asking && checked(h, IDC_N)) S.picAdd = 1; saveSettings(); EndDialog(h, 1); break; }
+        case IDC_O: if (checked(h, IDC_N)) { S.picAdd = 2; saveSettings(); } EndDialog(h, 2); break;
         case IDCANCEL: EndDialog(h, 0);
         }
+        break;
+    case WM_DESTROY: RevokeDragDrop(h);
     }
     return FALSE;
 }
 bool pictureDlg(HWND h, const std::wstring& file, bool clip, std::string& name, Bytes& data) { PicD d; d.file = file; d.clip = clip; d.name = &name; d.data = &data; bool r = run(h, IDD_PIC, picProc, &d) == 1; if (d.bmp) DeleteObject(d.bmp); return r; }
+int askPicture(HWND h, const std::wstring& f, bool more, std::string& name, Bytes& data) {
+    PicD d; d.src = readPicture(f); if (!d.src) return 3; d.file = f; d.clip = false; d.name = &name; d.data = &data; d.asking = true; d.more = more; int r = (int)run(h, IDD_PIC, picProc, &d); if (d.bmp) DeleteObject(d.bmp); return r < 0 ? 0 : r;
+}
 
 void registerControls() {
     WNDCLASSEXW c{ sizeof c }; c.hInstance = hInst; c.hCursor = LoadCursor(nullptr, IDC_ARROW); c.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP));
@@ -484,3 +529,53 @@ void registerControls() {
     c.cbWndExtra = 0; c.lpfnWndProc = edProc; c.lpszClassName = L"STEditor"; c.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); RegisterClassExW(&c);
     c.lpfnWndProc = pvProc; c.lpszClassName = L"STPicture"; c.hbrBackground = nullptr; RegisterClassExW(&c);
 }
+
+// ------------------------------------------------------------ real floppies
+static DWORD WINAPI floppyThread(void* p) { ((FloppyJob*)p)->run(); return 0; }
+// the disk map: a square for each track, ten across, side 0 on the left
+static void drawTracks(HDC wd, RECT r, FloppyJob& j) {
+    int W = r.right, H = r.bottom, C = sc(19), x0 = sc(26), x1 = x0 + C * 10 + sc(44), top = sc(22); HDC dc = CreateCompatibleDC(wd); HBITMAP bm = CreateCompatibleBitmap(wd, W, H); HGDIOBJ ob = SelectObject(dc, bm), of = SelectObject(dc, uiFont); FillRect(dc, &r, GetSysColorBrush(COLOR_3DFACE)); SetBkMode(dc, TRANSPARENT);
+    static const COLORREF K[] = { RGB(214, 219, 227), RGB(47, 111, 196), RGB(58, 158, 84), RGB(232, 163, 23), RGB(202, 52, 40), RGB(168, 178, 192) };
+    for (int h = 0; h < j.sides; h++) {
+        int x = h ? x1 : x0; RECT q{ x, 0, x + C * 10, sc(20) }; DrawTextW(dc, wfmt(L"Side %d", h).c_str(), -1, &q, DT_SINGLELINE);
+        for (int c = 0; c < j.tracks; c++) { int st = std::min((int)j.state[c][h], 5); RECT b{ x + c % 10 * C, top + c / 10 * C, x + c % 10 * C + C - sc(2), top + c / 10 * C + C - sc(2) }; HBRUSH br = CreateSolidBrush(K[st]); FillRect(dc, &b, br); DeleteObject(br); if (st == FloppyJob::PARTLY || st == FloppyJob::BAD) { SetTextColor(dc, st == FloppyJob::BAD ? RGB(255, 255, 255) : 0); DrawTextW(dc, st == FloppyJob::BAD ? L"\x00d7" : L"!", -1, &b, DT_SINGLELINE | DT_CENTER | DT_VCENTER); SetTextColor(dc, GetSysColor(COLOR_BTNTEXT)); } }
+        for (int k = 0; k * 10 < j.tracks; k++) { RECT b{ x - sc(26), top + k * C, x - sc(6), top + k * C + C - sc(2) }; DrawTextW(dc, std::to_wstring(k * 10).c_str(), -1, &b, DT_SINGLELINE | DT_RIGHT | DT_VCENTER); }
+    }
+    BitBlt(wd, 0, 0, W, H, dc, 0, 0, SRCCOPY); SelectObject(dc, of); SelectObject(dc, ob); DeleteObject(bm); DeleteDC(dc);
+}
+struct FlopD { FloppyJob* j; HANDLE th = nullptr; };
+static INT_PTR CALLBACK flopProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    auto* d = self<FlopD>(h, m, l);
+    switch (m) {
+    case WM_INITDIALOG: {
+        int gw = sc(26 + 190 + 44 + 190 + 2), gh = sc(22 + 9 * 19), M = sc(14), W = gw + 2 * M, H = sc(40) + gh + sc(48); RECT r{ 0, 0, W, H }, o; AdjustWindowRect(&r, GetWindowLongW(h, GWL_STYLE), FALSE); GetWindowRect(GetParent(h), &o); int ww = r.right - r.left, hh = r.bottom - r.top; SetWindowPos(h, nullptr, (o.left + o.right - ww) / 2, std::max(0L, (o.top + o.bottom - hh) / 2), ww, hh, SWP_NOZORDER);
+        auto mv = [&](int id, int x, int y, int cx, int cy) { MoveWindow(GetDlgItem(h, id), x, y, cx, cy, TRUE); }; mv(IDC_A, M, sc(12), gw, sc(20)); mv(IDC_B, M, sc(40), gw, gh); mv(IDC_C, M, H - sc(36), gw - sc(100), sc(20)); mv(IDCANCEL, W - M - sc(84), H - sc(40), sc(84), sc(27));
+        setText(h, 0, d->j->kind == FloppyJob::READ ? L"Reading floppy" : L"Writing floppy"); setText(h, IDC_A, L"Starting the drive..."); SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); d->th = CreateThread(nullptr, 0, floppyThread, d->j, 0, nullptr); if (!d->th) { EndDialog(h, 0); return TRUE; } SetTimer(h, 1, 100, nullptr); return TRUE;
+    }
+    case WM_DRAWITEM: { auto* i = (DRAWITEMSTRUCT*)l; drawTracks(i->hDC, i->rcItem, *d->j); return TRUE; }
+    case WM_TIMER: {
+        FloppyJob& j = *d->j; InvalidateRect(GetDlgItem(h, IDC_B), nullptr, FALSE); if (j.done) { KillTimer(h, 1); WaitForSingleObject(d->th, INFINITE); CloseHandle(d->th); d->th = nullptr; SetThreadExecutionState(ES_CONTINUOUS); EndDialog(h, 1); return TRUE; }
+        int fin = 0; for (int c = 0; c < j.tracks; c++) for (int k = 0; k < j.sides; k++) { int s = j.state[c][k]; fin += s >= FloppyJob::GOOD && s <= FloppyJob::BAD; }
+        std::wstring s = j.stop ? L"Stopping..." : j.cyl < 0 ? L"Starting the drive..." : (j.kind == FloppyJob::READ ? L"Reading" : j.kind == FloppyJob::UPDATE && !j.touched ? L"Making sure it is the same disk:" : L"Writing and checking") + wfmt(L" track %d, side %d", (int)j.cyl, (int)j.head), t = j.kind == FloppyJob::UPDATE ? L"Only the tracks that need it are written" : wfmt(L"%d of %d tracks", fin, j.tracks * j.sides);
+        if (s != getText(h, IDC_A)) setText(h, IDC_A, s); if (t != getText(h, IDC_C)) setText(h, IDC_C, t); return TRUE;
+    }
+    case WM_COMMAND: if (LOWORD(w) == IDCANCEL && d->th && !d->j->stop) { if (d->j->touched && ask(h, L"Stop writing?\n\nThe floppy will be left half written, and may not be readable until you write it again.", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return TRUE; d->j->stop = true; if (IsWindow(h)) EnableWindow(GetDlgItem(h, IDCANCEL), FALSE); } return TRUE;
+    }
+    return FALSE;
+}
+bool floppyRun(HWND h, FloppyJob& j) { if (S.flDrive < 0 && !floppySetup(h)) return false; j.port = S.flPort; j.drive = S.flDrive; FlopD d{ &j }; return run(h, IDD_FLOPPY, flopProc, &d) == 1; }     // the setup comes up the first time
+struct FlSet { std::vector<FloppyPort> ports; std::unique_ptr<FloppyJob> j; HANDLE th = nullptr; };
+static INT_PTR CALLBACK flSetProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    auto* d = self<FlSet>(h, m, l); auto port = [&] { int i = comboSel(h, IDC_B); return i < 1 ? std::string() : i <= (int)d->ports.size() ? d->ports[i - 1].path : S.flPort; };
+    switch (m) {
+    case WM_INITDIALOG: { for (auto s : FLOPPY_DRIVES) comboAdd(h, IDC_A, wide(s).c_str()); comboSet(h, IDC_A, std::max(0, S.flDrive)); d->ports = floppyPorts(); comboAdd(h, IDC_B, L"(find it automatically)"); int sel = 0; for (size_t i = 0; i < d->ports.size(); i++) { comboAdd(h, IDC_B, wide(d->ports[i].name).c_str()); if (d->ports[i].path == S.flPort) sel = (int)i + 1; } if (!sel && !S.flPort.empty()) { comboAdd(h, IDC_B, (wide(S.flPort) + L" (not connected)").c_str()); sel = (int)d->ports.size() + 1; } comboSet(h, IDC_B, sel); return TRUE; }
+    case WM_TIMER: if (d->j && d->j->done) { KillTimer(h, 1); WaitForSingleObject(d->th, INFINITE); CloseHandle(d->th); d->th = nullptr; for (int i : { IDC_E, IDOK, IDCANCEL }) EnableWindow(GetDlgItem(h, i), TRUE); setText(h, IDC_D, L"Test only looks: put any disk in the drive first."); ask(h, (d->j->device.empty() ? L"" : wide(d->j->device) + L"\n\n") + (d->j->ok ? wfmt(L"The drive works, and there is a disk in it turning at %.0f rpm.", d->j->rpm) : wide(d->j->error)), MB_OK | (d->j->ok ? MB_ICONINFORMATION : MB_ICONWARNING)); } return TRUE;
+    case WM_COMMAND: switch (LOWORD(w)) {
+        case IDC_E: if (d->th) break; d->j.reset(new FloppyJob); d->j->kind = FloppyJob::TEST; d->j->port = port(); d->j->drive = comboSel(h, IDC_A); d->th = CreateThread(nullptr, 0, floppyThread, d->j.get(), 0, nullptr); if (!d->th) break; for (int i : { IDC_E, IDOK, IDCANCEL }) EnableWindow(GetDlgItem(h, i), FALSE); setText(h, IDC_D, L"Testing..."); SetTimer(h, 1, 100, nullptr); break;
+        case IDOK: if (d->th) break; S.flPort = port(); S.flDrive = comboSel(h, IDC_A); saveSettings(); EndDialog(h, 1); break;
+        case IDCANCEL: if (!d->th) EndDialog(h, 0);
+        } return TRUE;
+    }
+    return FALSE;
+}
+bool floppySetup(HWND h) { FlSet d; return run(h, IDD_FLSETUP, flSetProc, &d) == 1; }
