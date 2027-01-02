@@ -18,7 +18,7 @@ static void palette(const uint16_t* pal, int n, uint32_t* out) {
         out[i] = r * 17 << 16 | g * 17 << 8 | b * 17;
     }
 }
-static const char* RES[] = { "320 x 200, 16 colours", "640 x 200, 4 colours", "640 x 400, mono" };
+static const char* RES[] = { "320 x 200, 16 colors", "640 x 200, 4 colors", "640 x 400, mono" };
 Pic renderSt(const uint8_t* s, const uint16_t* pal, int res, const std::string& what) {
     Pic p; res &= 3; if (res > 2) return p;
     p.w = res ? 640 : 320; p.h = res == 2 ? 400 : 200; p.ay = res == 1 ? 2 : 1; p.rgb.resize(p.w * p.h);
@@ -72,7 +72,7 @@ static Pic tiny(const Bytes& f) {
     }
     return n == 16000 ? renderSt(scr.data(), pal, res, "Tiny") : Pic();
 }
-static Pic spectrum(const uint8_t* scr, const uint16_t* pal, const char* what) {   // 199 lines of 48 colours
+static Pic spectrum(const uint8_t* scr, const uint16_t* pal, const char* what) {   // 199 lines of 48 colors
     Pic p; p.w = 320; p.h = 200; p.rgb.assign(64000, 0);
     std::vector<uint32_t> c(199 * 48); palette(pal, 199 * 48, c.data());
     for (int y = 1; y < 200; y++) for (int x = 0; x < 320; x++) {
@@ -81,7 +81,7 @@ static Pic spectrum(const uint8_t* scr, const uint16_t* pal, const char* what) {
         int x1 = v * 10 + (v & 1 ? -5 : 1), i = x < x1 ? v : x >= x1 + 160 ? v + 32 : v + 16;
         p.rgb[y * 320 + x] = c[(y - 1) * 48 + i];
     }
-    p.info = std::string(what) + ", 320 x 199, 512 colours"; return p;
+    p.info = std::string(what) + ", 320 x 199, 512 colors"; return p;
 }
 static Pic spc(const Bytes& f) {
     uint32_t dl = be32(&f[4]), cl = be32(&f[8]); if (12 + (uint64_t)dl + cl > f.size()) return Pic();
@@ -161,7 +161,7 @@ static Pic ilbm(const Bytes& f) {
         }
     }
     if (w >= 600 && h <= 256) r.ay = 2;
-    r.info = fmt("IFF ILBM, %d x %d, %s", w, h, ham ? "HAM" : fmt("%d colours", 1 << np).c_str()); return r;
+    r.info = fmt("IFF ILBM, %d x %d, %s", w, h, ham ? "HAM" : fmt("%d colors", 1 << np).c_str()); return r;
 }
 Pic loadPicture(const Bytes& f, const std::string& x) {
     static const uint16_t mono[16] = { 0x777 }; uint16_t pal[16];
@@ -228,7 +228,7 @@ StPic convertToSt(const std::vector<uint32_t>& in, const ConvertOpts& o) {
     std::vector<V> pal;
     if (nc == 2) pal = { V{ { 255, 255, 255 } }, V{ { 0, 0, 0 } } };
     else {
-        // histogram of 15-bit colours, then median cut, then k-means
+        // histogram of 15-bit colors, then median cut, then k-means
         std::vector<int> cnt(32768); std::vector<V> sum(32768, V{});
         for (auto& p : px) { int i = (int)p.c[0] >> 3 << 10 | (int)p.c[1] >> 3 << 5 | (int)p.c[2] >> 3; cnt[i]++; for (int j = 0; j < 3; j++) sum[i].c[j] += p.c[j]; }
         struct H { V v; float n; }; std::vector<H> hs; for (int i = 0; i < 32768; i++) if (cnt[i]) { H q; q.n = cnt[i]; for (int j = 0; j < 3; j++) q.v.c[j] = sum[i].c[j] / cnt[i]; hs.push_back(q); }

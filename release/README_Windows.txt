@@ -1,4 +1,4 @@
-ST DISK MANAGER 1.4.1 - by TjLaZer 2026
+ST DISK MANAGER 1.5.2 - by TjLaZer 2026
 
 Views, edits and copies files on Atari ST disk images. One program, nothing to
 install: run STDiskManager.exe.
@@ -13,10 +13,34 @@ SAVES    .ST and .MSA
   Right-click the list to change the choice, or to crunch programs already on
   the disk. Unpack (F6) restores them.
 - Drop a picture (JPG, PNG and others) on the window to turn it into an ST
-  picture: choose the screen mode, format, colours and crop, with a preview.
+  picture: choose the screen mode, format, colors and crop, with a preview.
   Tick "Do this every time" to skip the question. Right-click the list, Make
   pictures ST format when adding, brings it back.
 - Press F1 in the program for tips and keys.
+
+BOOT MENU MAKER (Disk menu, Ctrl+M)
+  Makes a menu that comes up when the ST starts and runs the games on the disk.
+  The live preview shows every change. Open it again later to change the menu,
+  also one that was made on the ST itself.
+  - Games: up to 30, in your own order, or listed by the menu itself. Drag a
+    line to move it. Each can have a long name of up to 35 letters.
+  - Letters: 4 kinds with styles, effects and sizes, also smooth with shades.
+  - 12 themes, or your own colors: click a part of the preview to change it.
+  - Backgrounds: bands, stars, a frame, or any picture, changed to 8 colors.
+  - Scrolling text of up to 1000 letters, in 3 sizes.
+  - Spacing: how far apart the texts and the games are.
+  - Save menu as: keeps the look and texts in a .mnu file. Load menu uses it on
+    another disk, with the games of that disk. The ST version reads it too.
+  - Rename or move a game on the disk, and the menu follows.
+  The plain ST letters come from the ST itself, so they look a little different
+  there than in the preview.
+
+MORE TOOLS
+  Check for viruses (Disk menu): looks at the boot sector, and cleans it if you
+  want. It also looks when you open a disk, and tells you if it finds one.
+  Read many floppies in a row (Floppy menu): saves one disk after the other with
+  a number in the name, and lists them in DISKLOG.TXT.
+  Pack data as Pack-Ice, and Make a ZIP: right-click the files.
 
 REAL FLOPPIES (Floppy button)
   Needs a Greaseweazle on USB with a 3.5 inch drive on it. A PC drive will do.
@@ -45,9 +69,15 @@ LIMITS
 - Atomik, Automation 5, Speedpacker and Firepack files are named, not unpacked.
 - Desk accessories, and programs with extra data stuck on the end, are not
   crunched.
-- UPX needs your own upx.exe. Set it in Tools, Settings.
+- Crunching with UPX needs your own upx.exe. Set it in Tools, Settings.
+  Unpacking does not.
 
 SOURCE
 Build with MinGW-w64: make
 Uses ancient (Teemu Suutari, BSD-2), lhasa (Simon Howard, ISC) and
 miniz (Rich Geldreich, MIT). Their licences are in third_party.
+The boot menu program in src/st is built with the version for the ST itself.
+
+Virus names and texts: the Ultimate Virus Killer book by Richard Karsmakers.
+Letters in the boot menu: DejaVu Serif, Comic Relief and Poppins, and Unscii by
+Viznut in the preview. These are free fonts, see licences\fonts.txt.

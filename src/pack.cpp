@@ -1,4 +1,5 @@
 #include "pack.h"
+#include "st/stcode.h"
 #include <algorithm>
 #include <cstring>
 #include <ancient/ancient.hpp>
@@ -76,6 +77,7 @@ bool findPacked(const Bytes& f, Packed& out) {
     if (f.size() < 16 || f.size() > LIMIT) return false;
     bool prg = f[0] == 0x60 && f[1] == 0x1A;
     if (!prg) return tryAt(f, 0, true, out);
+    uint32_t raw; if (int at = st_upxfind(f.data(), (uint32_t)f.size(), &raw)) { out = { "UPX", (size_t)at, raw }; return true; }
     for (size_t o = 28; o + 32 < f.size() && o < 8192; o += 2) {        // depacker stubs are short
         const uint8_t* p = &f[o];
         bool magic = !memcmp(p, "ICE!", 4) || !memcmp(p, "Ice!", 4) || !memcmp(p, "LSD!", 4) || !memcmp(p, "TMM!", 4) || !memcmp(p, "TSM!", 4) || !memcmp(p, "SHE!", 4) || !memcmp(p, "RNC\1", 4) || !memcmp(p, "RNC\2", 4) || !memcmp(p, "TPWM", 4) || !memcmp(p, "PP20", 4);
@@ -84,6 +86,7 @@ bool findPacked(const Bytes& f, Packed& out) {
     return false;
 }
 Bytes unpack(const Bytes& f, const Packed& p) {
+    if (p.name == "UPX") { Bytes o(p.rawSize + 64); if (st_upx(f.data(), (uint32_t)f.size(), (int)p.offset, o.data(), (uint32_t)p.rawSize)) throw Err("The packed program is damaged, or it uses a kind of UPX packing that is not known here."); o.resize(p.rawSize); return o; }
     try {
         ancient::Decompressor d(f.data() + p.offset, f.size() - p.offset, p.offset == 0, true); auto r = d.decompress(true);
         return Bytes(r.begin(), r.end());

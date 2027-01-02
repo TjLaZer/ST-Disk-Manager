@@ -5,16 +5,16 @@
 IDI_APP ICON "app.ico"
 1 24 "app.manifest"
 1 VERSIONINFO
-FILEVERSION 1,4,1,0
-PRODUCTVERSION 1,4,1,0
+FILEVERSION 1,5,2,0
+PRODUCTVERSION 1,5,2,0
 BEGIN
  BLOCK "StringFileInfo" BEGIN BLOCK "040904b0" BEGIN
   VALUE "CompanyName", "TjLaZer"
   VALUE "FileDescription", "ST Disk Manager"
-  VALUE "FileVersion", "1.4.1"
+  VALUE "FileVersion", "1.5.2"
   VALUE "LegalCopyright", "by TjLaZer 2026"
   VALUE "ProductName", "ST Disk Manager"
-  VALUE "ProductVersion", "1.4.1"
+  VALUE "ProductVersion", "1.5.2"
  END END
  BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x409, 1200 END
 END
@@ -67,6 +67,8 @@ BEGIN
    MENUITEM "With &UPX", CM_UPXPACK
   END
   MENUITEM "Uncrunch with UPX", CM_UPXUNPACK
+  MENUITEM "Pac&k data as Pack-Ice...", CM_PACKDATA
+  MENUITEM "Make a &ZIP...", CM_MAKEZIP
   POPUP "Crunch programs &when adding" BEGIN
    MENUITEM "&Ask", CM_PK_ASK
    MENUITEM "Always, with the &built-in packer", CM_PK_BUILTIN
@@ -83,8 +85,10 @@ BEGIN
   MENUITEM "Disk &label...", CM_LABEL
   MENUITEM "&Boot sector...\tCtrl+B", CM_BOOT
   MENUITEM "&Start a program at boot...", CM_AUTORUN
+  MENUITEM "Boot &menu maker...\tCtrl+M", CM_BOOTMENU
   MENUITEM SEPARATOR
   MENUITEM "&Check disk...", CM_CHECK
+  MENUITEM "Check for &viruses...", CM_VIRUS
   MENUITEM "&Undelete files...", CM_UNDEL
   MENUITEM "Edit sec&tors...", CM_SECTORS
   POPUP "Copy to a new disk si&ze" BEGIN MENUITEM "-", CM_RESIZE0 END
@@ -93,6 +97,7 @@ BEGIN
  END
  POPUP "F&loppy" BEGIN
   MENUITEM "&Read a floppy...\tCtrl+R", CM_FL_READ
+  MENUITEM "Read &many floppies in a row...", CM_FL_MANY
   MENUITEM SEPARATOR
   MENUITEM "Write &changes back to the floppy\tCtrl+W", CM_FL_UPDATE
   MENUITEM "&Write this disk to a floppy...", CM_FL_WRITE
@@ -123,6 +128,8 @@ BEGIN
    MENUITEM "With the &built-in packer", CM_CRUNCH
    MENUITEM "With &UPX", CM_UPXPACK
   END
+  MENUITEM "Pac&k data as Pack-Ice...", CM_PACKDATA
+  MENUITEM "Make a &ZIP...", CM_MAKEZIP
   MENUITEM "D&isassemble\tCtrl+D", CM_DISASM
   MENUITEM "Save picture or &sound for Windows...", CM_SAVEPNG
   MENUITEM "S&tart at boot...", CM_AUTORUN
@@ -172,6 +179,7 @@ BEGIN
  "A", CM_SELALL, VIRTKEY, CONTROL
  "B", CM_BOOT, VIRTKEY, CONTROL
  "P", CM_PICTURE, VIRTKEY, CONTROL
+ "M", CM_BOOTMENU, VIRTKEY, CONTROL
  "R", CM_FL_READ, VIRTKEY, CONTROL
  "W", CM_FL_UPDATE, VIRTKEY, CONTROL
  VK_DELETE, CM_DELETE, VIRTKEY
@@ -239,7 +247,7 @@ BEGIN
  LTEXT "",IDC_B,10,116,242,10
  AUTOCHECKBOX "Clear the screen first",IDC_C,10,130,110,10
  AUTOCHECKBOX "Wait for a key",IDC_D,130,130,110,10
- AUTOCHECKBOX "Set colours:",IDC_E,10,147,56,10
+ AUTOCHECKBOX "Set colors:",IDC_E,10,147,56,10
  COMBOBOX IDC_F,70,145,70,160,CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP
  LTEXT "text on",-1,144,147,28,10
  COMBOBOX IDC_G,174,145,78,160,CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP
@@ -281,7 +289,7 @@ BEGIN
  COMBOBOX IDC_D,52,171,120,80,CBS_DROPDOWNLIST|WS_TABSTOP
  LTEXT "Dither:",-1,10,191,40,10
  COMBOBOX IDC_E,52,189,120,80,CBS_DROPDOWNLIST|WS_TABSTOP
- AUTOCHECKBOX "STE palette (4096 colours)",IDC_F,52,208,120,10
+ AUTOCHECKBOX "STE palette (4096 colors)",IDC_F,52,208,120,10
  LTEXT "Brightness:",-1,190,155,44,10
  CONTROL "",IDC_G,TRACKBAR_CLASS,TBS_NOTICKS|WS_TABSTOP,234,152,176,14
  LTEXT "Contrast:",-1,190,173,44,10
@@ -372,7 +380,7 @@ CAPTION "About ST Disk Manager"
 FNT
 BEGIN
  CONTROL "",IDC_A,"STATIC",SS_OWNERDRAW,12,12,40,40
- LTEXT "ST Disk Manager 1.4.1",IDC_B,64,12,176,14
+ LTEXT "ST Disk Manager 1.5.2",IDC_B,64,12,176,14
  LTEXT "by TjLaZer 2026",-1,64,28,176,10
  LTEXT "Views, edits and copies files on Atari ST .ST and .MSA disk images.",-1,64,42,176,20
  LTEXT "Uses ancient by Teemu Suutari, lhasa by Simon Howard and miniz by Rich Geldreich. See the licences in the source package.",-1,12,68,226,28

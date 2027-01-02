@@ -80,10 +80,14 @@ void pictureWin(HWND h, const std::wstring& title, const Pic& p);
 void setHexData(HWND hex, const Bytes& b);
 HBITMAP picBitmap(const Pic& p);
 void paintPic(HDC dc, RECT r, const Pic& p, HBITMAP bmp, COLORREF bg, bool whole);
+bool pickPicture320(HWND h, std::vector<uint32_t>& rgb);    // asks for a picture and makes it 320 x 200
 std::unique_ptr<Gdiplus::Bitmap> clipboardPicture(HWND h);
 bool savePng(const Pic& p, const std::wstring& path);
 
+// winui.cpp
+struct Host; std::unique_ptr<Host> winHost(HWND h);
+
 // art.cpp
-enum Art { A_NEW, A_OPEN, A_SAVE, A_ADD, A_EXTRACT, A_FOLDER, A_DELETE, A_VIEW, A_EDIT, A_UNPACK, A_PICTURE, A_BOOT, A_CHECK, A_TEST, A_FILEPROG, A_FILEPIC, A_FILETEXT, A_FILESOUND, A_FILEARC, A_FILEDATA, A_UP, A_DISK, A_ADDDIR, A_FLOPPY };
+enum Art { A_NEW, A_OPEN, A_SAVE, A_ADD, A_EXTRACT, A_FOLDER, A_DELETE, A_VIEW, A_EDIT, A_UNPACK, A_PICTURE, A_BOOT, A_CHECK, A_TEST, A_FILEPROG, A_FILEPIC, A_FILETEXT, A_FILESOUND, A_FILEARC, A_FILEDATA, A_UP, A_DISK, A_ADDDIR, A_FLOPPY, A_MENU };
 void drawArt(Gdiplus::Graphics& g, Art a, float x, float y, float size, bool enabled = true);
 Art artFor(Kind k);

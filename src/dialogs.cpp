@@ -418,18 +418,20 @@ struct FileDrop : IDropTarget {      // hands the first dropped file to the wind
     STDMETHODIMP DragEnter(IDataObject* d, DWORD k, POINTL p, DWORD* e) override { ok = d->QueryGetData(&f) == S_OK && IsWindowEnabled(h); return DragOver(k, p, e); } STDMETHODIMP DragOver(DWORD, POINTL, DWORD* e) override { *e = ok ? DROPEFFECT_COPY : DROPEFFECT_NONE; return S_OK; } STDMETHODIMP DragLeave() override { return S_OK; }
     STDMETHODIMP Drop(IDataObject* d, DWORD, POINTL, DWORD* e) override { *e = DROPEFFECT_NONE; STGMEDIUM m; if (!ok || FAILED(d->GetData(&f, &m))) return S_OK; HDROP q = (HDROP)m.hGlobal; auto* s = new std::wstring(DragQueryFileW(q, 0, nullptr, 0) + 1, 0); s->resize(DragQueryFileW(q, 0, &(*s)[0], (UINT)s->size())); ReleaseStgMedium(&m); *e = DROPEFFECT_COPY; PostMessageW(h, WM_APP + 5, 0, (LPARAM)s); return S_OK; }
 };
+static const wchar_t PICFILTER[] = L"Pictures\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.pi1;*.pi2;*.pi3;*.pc1;*.pc2;*.pc3;*.neo;*.iff;*.spu;*.spc;*.tny;*.img\0All files\0*.*\0";
 struct PicD { std::wstring file; bool clip; std::string* name; Bytes* data; std::unique_ptr<Bitmap> src; RectF crop{ 0, 0, 1, 1 }; bool drag = false; PointF a; StPic st; Pic view; HBITMAP bmp = nullptr; HWND h; std::unique_ptr<FileDrop> drop; bool asking = false, more = false; };
 static RectF srcRect(PicD* d, RECT r) { float W = r.right, H = r.bottom, w = d->src->GetWidth(), h = d->src->GetHeight(), s = std::min(W / w, H / h); return RectF((W - w * s) / 2, (H - h * s) / 2, w * s, h * s); }
-static StPic stFrom(Bitmap& src, RectF crop, const ConvertOpts& o, int fit) {
-    int w = o.res ? 640 : 320, ht = o.res == 2 ? 400 : 200; float iw = src.GetWidth(), ih = src.GetHeight(), cx = crop.X * iw, cy = crop.Y * ih, cw = std::max(1.f, crop.Width * iw), ch = std::max(1.f, crop.Height * ih);
+static std::vector<uint32_t> screenFrom(Bitmap& src, RectF crop, int res, int fit) {
+    int w = res ? 640 : 320, ht = res == 2 ? 400 : 200; float iw = src.GetWidth(), ih = src.GetHeight(), cx = crop.X * iw, cy = crop.Y * ih, cw = std::max(1.f, crop.Width * iw), ch = std::max(1.f, crop.Height * ih);
     float lw = 320, lh = 200; RectF dst(0, 0, lw, lh);
     if (fit == 0) { float s = std::min(lw / cw, lh / ch); dst = RectF((lw - cw * s) / 2, (lh - ch * s) / 2, cw * s, ch * s); }
     if (fit == 1) { float s = std::max(lw / cw, lh / ch), vw = lw / s, vh = lh / s; cx += (cw - vw) / 2; cy += (ch - vh) / 2; cw = vw; ch = vh; }
     dst.X *= w / lw; dst.Width *= w / lw; dst.Y *= ht / lh; dst.Height *= ht / lh;
     Bitmap b(w, ht, PixelFormat32bppRGB); { Graphics g(&b); g.Clear(Color(0, 0, 0)); g.SetInterpolationMode(iw <= w && ih <= ht && cw * 2 <= w ? InterpolationModeNearestNeighbor : InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(PixelOffsetModeHalf); ImageAttributes at; at.SetWrapMode(WrapModeTileFlipXY); g.DrawImage(&src, dst, cx, cy, cw, ch, UnitPixel, &at); }
     std::vector<uint32_t> px(w * ht); BitmapData bd; Rect r(0, 0, w, ht); b.LockBits(&r, ImageLockModeRead, PixelFormat32bppRGB, &bd); for (int y = 0; y < ht; y++) memcpy(&px[y * w], (uint8_t*)bd.Scan0 + y * bd.Stride, w * 4); b.UnlockBits(&bd); for (auto& c : px) c &= 0xFFFFFF;
-    return convertToSt(px, o);
+    return px;
 }
+static StPic stFrom(Bitmap& src, RectF crop, const ConvertOpts& o, int fit) { return convertToSt(screenFrom(src, crop, o.res, fit), o); }
 static void picConvert(PicD* d) {
     HWND h = d->h; EnableWindow(GetDlgItem(h, IDOK), d->src != nullptr); if (!d->src) return;
     ConvertOpts o; o.res = comboSel(h, IDC_C); o.dither = comboSel(h, IDC_E); o.ste = checked(h, IDC_F); o.bright = (int)SendDlgItemMessageW(h, IDC_G, TBM_GETPOS, 0, 0) - 50; o.contrast = (int)SendDlgItemMessageW(h, IDC_H, TBM_GETPOS, 0, 0) - 50;
@@ -468,7 +470,7 @@ static void picLoad(PicD* d, const std::wstring& f) {
 bool isPcPicture(const std::wstring& p) { std::string x = extOf(upper(narrow(p))); for (auto k : { "JPG", "JPEG", "JPE", "JFIF", "PNG", "BMP", "GIF", "TIF", "TIFF", "WEBP", "HEIC", "HEIF" }) if (x == k) return true; return false; }
 bool fileToSt(const std::wstring& f, std::string& ext, Bytes& out) { auto b = readPicture(f); if (!b) return false; ConvertOpts o; o.res = S.picRes; o.dither = S.picDit; o.ste = S.picSte; out = picSave(stFrom(*b, RectF(0, 0, 1, 1), o, S.picFit), S.picFmt); ext = picExtOf(S.picFmt, S.picRes); return true; }
 static void picCombos(HWND h, int res, int fit, int form) {
-    for (auto s : { L"Low: 320 x 200, 16 colours", L"Medium: 640 x 200, 4 colours", L"High: 640 x 400, mono" }) comboAdd(h, res, s); for (auto s : { L"Fit all of it", L"Fill the screen", L"Stretch" }) comboAdd(h, fit, s); for (auto s : { L"Degas", L"Degas packed", L"NEOchrome" }) comboAdd(h, form, s); comboSet(h, res, S.picRes); comboSet(h, fit, S.picFit); comboSet(h, form, S.picFmt);
+    for (auto s : { L"Low: 320 x 200, 16 colors", L"Medium: 640 x 200, 4 colors", L"High: 640 x 400, mono" }) comboAdd(h, res, s); for (auto s : { L"Fit all of it", L"Fill the screen", L"Stretch" }) comboAdd(h, fit, s); for (auto s : { L"Degas", L"Degas packed", L"NEOchrome" }) comboAdd(h, form, s); comboSet(h, res, S.picRes); comboSet(h, fit, S.picFit); comboSet(h, form, S.picFmt);
 }
 static LRESULT CALLBACK cropProc(HWND c, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
     PicD* d = (PicD*)ref; RECT r; GetClientRect(c, &r);
@@ -507,7 +509,7 @@ static INT_PTR CALLBACK picProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         switch (LOWORD(w)) {
         case IDC_C: case IDC_D: case IDC_E: case IDC_I: if (HIWORD(w) == CBN_SELCHANGE) { EnableWindow(GetDlgItem(h, IDC_F), comboSel(h, IDC_C) != 2); setText(h, IDC_K, wide("." + picExt(h))); if (LOWORD(w) != IDC_I) picConvert(d); } break;
         case IDC_F: picConvert(d); break;
-        case IDC_L: { std::vector<std::wstring> f; if (openDlg(h, L"Load picture", L"Pictures\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.pi1;*.pi2;*.pi3;*.pc1;*.pc2;*.pc3;*.neo;*.iff;*.spu;*.spc;*.tny;*.img\0All files\0*.*\0", f, false)) picLoad(d, f[0]); break; }
+        case IDC_L: { std::vector<std::wstring> f; if (openDlg(h, L"Load picture", PICFILTER, f, false)) picLoad(d, f[0]); break; }
         case IDC_M: { auto b = clipboardPicture(h); if (!b) { errorBox(h, "There is no picture on the clipboard."); break; } d->src = std::move(b); d->crop = RectF(0, 0, 1, 1); InvalidateRect(GetDlgItem(h, IDC_A), nullptr, FALSE); picConvert(d); break; }
         case IDOK: { std::string n = upper(wSt(getText(h, IDC_J))) + "." + picExt(h); if (!validName(n)) { errorBox(h, "Type a name of 1 to 8 letters or numbers."); break; } int f = comboSel(h, IDC_I); *d->data = picSave(d->st, f); *d->name = n; S.picRes = comboSel(h, IDC_C); S.picFit = comboSel(h, IDC_D); S.picDit = comboSel(h, IDC_E); S.picFmt = f; S.picSte = checked(h, IDC_F); if (d->asking && checked(h, IDC_N)) S.picAdd = 1; saveSettings(); EndDialog(h, 1); break; }
         case IDC_O: if (checked(h, IDC_N)) { S.picAdd = 2; saveSettings(); } EndDialog(h, 2); break;
@@ -521,6 +523,9 @@ static INT_PTR CALLBACK picProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 bool pictureDlg(HWND h, const std::wstring& file, bool clip, std::string& name, Bytes& data) { PicD d; d.file = file; d.clip = clip; d.name = &name; d.data = &data; bool r = run(h, IDD_PIC, picProc, &d) == 1; if (d.bmp) DeleteObject(d.bmp); return r; }
 int askPicture(HWND h, const std::wstring& f, bool more, std::string& name, Bytes& data) {
     PicD d; d.src = readPicture(f); if (!d.src) return 3; d.file = f; d.clip = false; d.name = &name; d.data = &data; d.asking = true; d.more = more; int r = (int)run(h, IDD_PIC, picProc, &d); if (d.bmp) DeleteObject(d.bmp); return r < 0 ? 0 : r;
+}
+bool pickPicture320(HWND h, std::vector<uint32_t>& rgb) {
+    std::vector<std::wstring> f; if (!openDlg(h, L"Choose a picture", PICFILTER, f, false)) return false; try { auto b = readPicture(f[0]); if (!b) throw Err("This picture could not be read. PNG, JPG, BMP, GIF, TIFF and Atari ST pictures work."); rgb = screenFrom(*b, RectF(0, 0, 1, 1), 0, 1); return true; } catch (Err& e) { errorBox(h, e.what()); return false; }
 }
 
 void registerControls() {

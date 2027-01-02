@@ -79,7 +79,7 @@ public:
     unsigned bootSum() const;
     bool bootExecutable() const { return img.size() >= 512 && bootSum() == 0x1234; }
     void setBootExecutable(bool on);
-    void setBootMessage(const std::string& text, bool clear, bool wait, int bgColour, int textColour);
+    void setBootMessage(const std::string& text, bool clear, bool wait, int bgColor, int textColor);
     void cleanBoot();
     Bytes bootSector() const { return Bytes(img.begin(), img.begin() + 512); }
     void importBoot(const Bytes& b);            // keeps this disk's own BPB

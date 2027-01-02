@@ -82,6 +82,11 @@
 #define CM_FL_WRITE 2083
 #define CM_FL_REPORT 2084
 #define CM_FL_SETUP 2085
+#define CM_BOOTMENU 2090
+#define CM_VIRUS 2091
+#define CM_PACKDATA 2092
+#define CM_MAKEZIP 2093
+#define CM_FL_MANY 2094
 #define CM_BOOT 2040
 #define CM_CHECK 2041
 #define CM_LABEL 2042

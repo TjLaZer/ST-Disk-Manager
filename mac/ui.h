@@ -18,7 +18,7 @@ bool openFiles(const std::string& title, std::vector<std::string>& out, bool mul
 std::string saveFile(const std::string& title, const std::string& name, const std::string& ext);        // empty if cancelled
 
 NSArray* dropTypes();       // files, and pictures dragged out of a browser
-@interface Flip : NSView { @public Fn* onLayout; std::function<Fn(NSPasteboard*)>* onBoard; Fn* wait; Fn* tick; } - (void)later:(Fn)f; - (void)every:(Fn)f; @end          // top-left origin
+@interface Flip : NSView { @public Fn* onLayout; std::function<Fn(NSPasteboard*)>* onBoard; Fn* wait; Fn* tick; double step; /* seconds, 0: 0.1 */ } - (void)later:(Fn)f; - (void)every:(Fn)f; @end          // top-left origin
 @interface Fire : NSObject { @public std::vector<Fn>* fns; Fn* onText; Fn* onClose; } - (void)fire:(id)s; @end
 @interface PicView : NSView { @public Pic* pic; bool whole; Fn* onClick; } - (void)setPic:(const Pic&)p; @end
 @interface HexView : NSView { @public Bytes* d; Bytes* orig; long cur; bool ascii, low, ro; double cw, ch; NSFont* font; Fn* moved; } - (void)setBytes:(const Bytes&)b; - (void)go:(long)p; @end

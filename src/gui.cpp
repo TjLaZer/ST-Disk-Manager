@@ -4,6 +4,9 @@
 #include "disasm.h"
 #include "pack.h"
 #include "crunch.h"
+#include "hostui.h"
+#include "bootmenu.h"
+#include "st/stcode.h"
 #include <algorithm>
 #include <cstdarg>
 #include <cstring>
@@ -105,6 +108,7 @@ std::string programListing(const Bytes& b, size_t lines) { size_t t = std::min<s
 
 // ------------------------------------------------------------ state
 static unsigned curDir() { return A.cwd.empty() ? 0 : A.cwd.back().cluster; }
+static std::string here(const std::string& name) { std::string p = "\\"; for (auto& c : A.cwd) p += c.name + "\\"; return p + name; }     // the path of a file in the open folder
 static void updateTitle() { std::wstring t = A.open ? A.title + (A.dirty ? L" *" : L"") + L" - " + APP : APP; SetWindowTextW(hMain, t.c_str()); }
 static void refresh(const std::string& select = ""); static void loadPreview();
 static void updateState() { updateTitle(); InvalidateRect(hBar, nullptr, FALSE); InvalidateRect(hPath, nullptr, FALSE); InvalidateRect(hStat, nullptr, FALSE); }
@@ -151,6 +155,8 @@ static bool okToLose() {
     if (!A.open || !A.dirty) return true; if (floppyChanged() && A.path.empty()) { int q = ask(hMain, L"This disk has changes that are not on the floppy yet.\n\nWrite them to the floppy now?\n\nYes: write the changes to the floppy\nNo: forget the changes\nCancel: go back, for example to save it as a disk image", MB_ICONQUESTION | MB_YESNOCANCEL); return q == IDNO || (q == IDYES && floppyBack()); }
     int r = ask(hMain, L"Save the changes to " + A.title + L"?", MB_YESNOCANCEL | MB_ICONQUESTION); return r == IDNO || (r == IDYES && doSave(false)); }
 static void setDisk(Disk d, const std::wstring& path, const std::wstring& title, bool dirty) { A.disk = std::move(d); A.open = true; A.dirty = dirty; A.path = path; A.title = title; A.backed = false; A.cwd.clear(); undoS.clear(); redoS.clear(); haveFloppy = false; sortCol = -1; statMsg = wide(A.disk.note); refresh(); }
+static void cleanVirus() { if (change(L"cleaning the boot sector", [&] { A.disk.cleanBoot(); })) { refresh(); status(L"The boot sector is clean now. Save the disk."); } }
+static void lookForVirus() { if (A.open && virusWindow(*winHost(hMain), A.disk, true)) cleanVirus(); }
 static void openPath(const std::wstring& p) {
     try {
         Bytes f = readFile(p); std::string x = narrow(wext(p)), kind; Disk d; std::wstring title = baseName(p);
@@ -159,9 +165,9 @@ static void openPath(const std::wstring& p) {
             std::vector<ArcItem> im; for (auto& i : all) if (!i.dir && looksLikeImage(i.data, extOf(i.name))) im.push_back(i);
             if (im.empty()) throw Err("There is no ST or MSA disk image in this archive.\n\nTo put its files on a disk, open or create the disk first and use Add.");
             int n = 0; if (im.size() > 1) { std::vector<std::wstring> v; for (auto& i : im) v.push_back(stW(i.name)); n = pickDlg(hMain, v); if (n < 0) return; }
-            if (!okToLose()) return; d.load(im[n].data, extOf(im[n].name)); std::string nm = im[n].name; size_t s = nm.rfind('\\'); if (s != std::string::npos) nm = nm.substr(s + 1); if (d.note.empty()) d.note = "Opened from " + narrow(title) + ". Use Save to keep it as a disk image."; A.msa = extOf(nm) == "MSA"; setDisk(std::move(d), L"", stW(nm), false); return;
+            if (!okToLose()) return; d.load(im[n].data, extOf(im[n].name)); std::string nm = im[n].name; size_t s = nm.rfind('\\'); if (s != std::string::npos) nm = nm.substr(s + 1); if (d.note.empty()) d.note = "Opened from " + narrow(title) + ". Use Save to keep it as a disk image."; A.msa = extOf(nm) == "MSA"; setDisk(std::move(d), L"", stW(nm), false); lookForVirus(); return;
         }
-        if (!okToLose()) return; d.load(f, x); bool native = x == "ST" || x == "MSA"; A.msa = f[0] == 0x0E && f[1] == 0x0F; setDisk(std::move(d), native ? p : L"", title, false); addRecent(p);
+        if (!okToLose()) return; d.load(f, x); bool native = x == "ST" || x == "MSA"; A.msa = f[0] == 0x0E && f[1] == 0x0F; setDisk(std::move(d), native ? p : L"", title, false); addRecent(p); lookForVirus();
     } catch (Err& e) { errorBox(hMain, e.what()); }
 }
 static bool doSave(bool as) {
@@ -271,9 +277,9 @@ static void doPaste() {
 static std::vector<std::wstring> dropNames(HDROP h) { std::vector<std::wstring> v; for (UINT i = 0, n = DragQueryFileW(h, ~0u, nullptr, 0); i < n; i++) { std::wstring s(DragQueryFileW(h, i, nullptr, 0) + 1, 0); s.resize(DragQueryFileW(h, i, &s[0], (UINT)s.size())); v.push_back(s); } return v; }
 static int rowAt(POINT p) { if (WindowFromPoint(p) != hList) return -1; ScreenToClient(hList, &p); LVHITTESTINFO t{}; t.pt = p; int row = ListView_HitTest(hList, &t); if (row < 0) return -1; LVITEMW i{}; i.mask = LVIF_PARAM; i.iItem = row; SendMessageW(hList, LVM_GETITEMW, 0, (LPARAM)&i); return i.lParam < 0 || A.items[i.lParam].isDir() ? row : -1; }   // only folders count
 static void onDrop(std::vector<std::wstring> v, POINT p) {
-    if (v.empty()) return; int row = A.open ? rowAt(p) : -1; unsigned dir = curDir(); bool onFolder = false;
-    if (row >= 0 && A.open) { LVITEMW i{}; i.mask = LVIF_PARAM; i.iItem = row; SendMessageW(hList, LVM_GETITEMW, 0, (LPARAM)&i); if (i.lParam < 0 && !A.cwd.empty()) { dir = A.cwd.size() > 1 ? A.cwd[A.cwd.size() - 2].cluster : 0; onFolder = true; } else if (i.lParam >= 0 && A.items[i.lParam].isDir()) { dir = A.items[i.lParam].cluster; onFolder = true; } }
-    if (dragging) { if (!onFolder) return; auto s = selected(); if (change(L"moving files", [&] { for (auto& e : s) if (!(e.isDir() && e.cluster == dir)) A.disk.move(e, dir); })) { refresh(); status(L"Moved."); } return; }
+    if (v.empty()) return; int row = A.open ? rowAt(p) : -1; unsigned dir = curDir(); bool onFolder = false; std::string into;
+    if (row >= 0 && A.open) { LVITEMW i{}; i.mask = LVIF_PARAM; i.iItem = row; SendMessageW(hList, LVM_GETITEMW, 0, (LPARAM)&i); if (i.lParam < 0 && !A.cwd.empty()) { dir = A.cwd.size() > 1 ? A.cwd[A.cwd.size() - 2].cluster : 0; onFolder = true; into = here(""); into.pop_back(); into.resize(into.rfind('\\') + 1); } else if (i.lParam >= 0 && A.items[i.lParam].isDir()) { dir = A.items[i.lParam].cluster; onFolder = true; into = here(A.items[i.lParam].name) + "\\"; } }
+    if (dragging) { if (!onFolder) return; auto s = selected(); int follow = 0; if (change(L"moving files", [&] { for (auto& e : s) if (!(e.isDir() && e.cluster == dir)) A.disk.move(e, dir); for (auto& e : s) if (!(e.isDir() && e.cluster == dir)) follow += menuFollow(A.disk, here(e.name), into + e.name); })) { refresh(); status(follow ? L"Moved. The boot menu on this disk starts it from its new place." : L"Moved."); } return; }
     SetForegroundWindow(hMain); std::wstring x = wext(v[0]); bool image = v.size() == 1 && (x == L"ST" || x == L"MSA" || x == L"STX" || x == L"DIM");
     if (v.size() == 1 && (x == L"ZIP" || x == L"LZH" || x == L"LHA" || x == L"GZ")) { if (!A.open) image = true; else try { Bytes b = readFile(v[0]); if (isArchive(b, "")) for (auto& i : openArchive(b)) { std::string e = extOf(i.name); if (e == "ST" || e == "MSA" || e == "STX") image = true; } } catch (Err&) {} }
     if (image) openPath(v[0]); else if (!A.open) errorBox(hMain, "Open or create a disk first, then drop files on it."); else addPaths(v, dir);
@@ -311,6 +317,18 @@ static void crunchSel(int how) {      // every selected program, as one undo ste
     if (!bad.empty()) { if (v.size() == 1) errorBox(hMain, bad); else reportDlg(hMain, L"Not crunched", stW(bad), false); }
 }
 static void doDisasm() { if (!needDos()) return; DirEnt e; if (!one(e)) return; try { Bytes b = A.disk.read(e); std::wstring t = stW(b.size() && isProgram(b) ? programListing(b, 200000) : listing68k(b.data(), b.size(), 0, 200000)); editTextWin(hMain, stW(e.name) + L" - 68000 code", b, true, &t); } catch (Err& x) { errorBox(hMain, x.what()); } }
+static void doPackData() {      // Pack-Ice, for the data files of programs that know it
+    if (!needDos()) return; std::vector<DirEnt> v; for (auto& e : selected()) if (!e.isDir()) v.push_back(e); if (v.empty()) { errorBox(hMain, "Select one or more files first."); return; }
+    if (ask(hMain, L"Pack " + (v.size() == 1 ? stW(v[0].name) : wfmt(L"these %d files", (int)v.size())) + L" as Pack-Ice?\n\nOnly programs that know Pack-Ice can use a packed file. Unpack makes it normal again. For programs, use Crunch.", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    int ok = 0; unsigned long was = 0, now = 0; std::string bad; HCURSOR old = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    bool done = change(L"packing data", [&] { for (auto& e : v) try { Bytes b = A.disk.read(e), o; Packed k; if (b.size() > 28 && be16(&b[0]) == 0x601A) throw Err("This is a program. Use Crunch."); if (findPacked(b, k) || isArchive(b, "")) throw Err("It is packed already."); o = packData(b); A.disk.write(curDir(), e.name, o, e.date, e.time, e.attr); ok++; was += b.size(); now += o.size(); } catch (Err& x) { bad += e.name + ": " + x.what() + "\r\n"; } });
+    SetCursor(old); if (!done) return; if (ok) { refresh(v[0].name); status((v.size() == 1 ? stW(v[0].name) : wfmt(L"Packed %d file(s)", ok)) + L": " + commas(was) + L" -> " + commas(now) + L" bytes"); } if (!bad.empty()) { if (v.size() == 1) errorBox(hMain, bad); else reportDlg(hMain, L"Not packed", stW(bad), false); }
+}
+static void doZip() {
+    if (!needDos()) return; auto v = selected(); if (v.empty()) { errorBox(hMain, "Select the files and folders for the ZIP first."); return; } std::string made; bool ok = false; Disk d = A.disk; try { ok = zipWindow(*winHost(hMain), d, curDir(), v, made); } catch (Err& x) { errorBox(hMain, x.what()); return; }
+    if (!ok) return; if (d.img != A.disk.img) { change(L"making a ZIP", [&] { A.disk.img = d.img; A.disk.mount(); }); refresh(made); status(stW(made) + L" is on the disk."); } else status(L"Saved " + wide(made));
+}
+static void doBootMenu() { if (!needDos()) return; Disk d = A.disk; try { if (!bootMenuMaker(*winHost(hMain), d)) return; } catch (Err& x) { errorBox(hMain, x.what()); return; } A.cwd.clear(); if (change(L"the boot menu", [&] { A.disk.img = d.img; A.disk.mount(); })) { refresh("AUTO"); status(L"The boot menu is on the disk. Save the disk, or press Test to try it."); } }
 static void doUnpack() {
     if (!needDos()) return; DirEnt e; if (!one(e)) return;
     try {
@@ -323,7 +341,7 @@ static void doUnpack() {
             int r = ask(hMain, m + L"Replace the packed file?\n\nYes: replace it.   No: keep both.", MB_YESNOCANCEL | MB_ICONQUESTION); if (r == IDCANCEL) return; uint16_t d, t; nowSt(d, t); std::string n = r == IDYES ? e.name : uniqueName(A.disk, curDir(), e.name); if (change(L"unpacking", [&] { A.disk.write(curDir(), n, o, d, t); })) { refresh(n); status(stW(n) + L" unpacked, " + commas(o.size()) + L" bytes"); } return;
         }
         std::string h = packerHint(b); if (h == "UPX") { crunchOne(2, false); return; }
-        errorBox(hMain, h.empty() ? e.name + " is not packed in a way this program knows.\n\nIt unpacks ZIP, LZH, Pack-Ice, JAM, Rob Northen, PowerPacker and others, and UPX if you have it." : e.name + " looks like it is packed with " + h + ", which cannot be unpacked here.");
+        errorBox(hMain, h.empty() ? e.name + " is not packed in a way this program knows.\n\nIt unpacks ZIP, LZH, Pack-Ice, JAM, Rob Northen, PowerPacker, UPX and others." : e.name + " looks like it is packed with " + h + ", which cannot be unpacked here.");
     } catch (Err& x) { errorBox(hMain, x.what()); }
 }
 static void pastePicture() { addPicture(true); }
@@ -363,7 +381,8 @@ static const wchar_t* KEYS =
     L"Getting files in and out\r\n"
     L"  Drag files or folders from Windows onto the list to add them.\r\n  Drag files out of the list to copy them to Windows.\r\n  Ctrl+C and Ctrl+V work with Windows and between two ST Disk Managers.\r\n  Drag onto a folder in the list to move files into it.\r\n  Names are changed to 8.3 capitals. Long names that clash get _1, _2...\r\n  ZIP and LZH files can be unpacked straight onto the disk.\r\n  Drop a PC picture (JPG, PNG...) to turn it into an ST picture.\r\n  Right-click the list to choose if it asks each time.\r\n\r\n"
     L"Disk images\r\n  Opens .ST, .MSA, .DIM and .STX, also inside ZIP. Saves .ST and .MSA.\r\n  Nothing is written until you press Save. The first Save keeps a .bak copy.\r\n  Undo goes back 30 steps.\r\n  Programs can be crunched as you add them. Right-click for the choice.\r\n  Right-click programs on the disk to crunch them too; you can select several.\r\n  Drop an image on the program or its window to open it.\r\n\r\n"
-    L"Keys\r\n  Enter\tOpen a folder, or view a file\r\n  Backspace\tGo up a folder\r\n  F2\tRename\r\n  F3\tView\r\n  F4\tEdit (text or hex)\r\n  F5\tTest in the emulator\r\n  F6, Ctrl+U\tUnpack\r\n  F7\tNew folder\r\n  Ctrl+E\tExtract the selected files\r\n  Ctrl+Shift+E\tExtract all files\r\n  Ins\tAdd files\r\n  Shift+Ins\tAdd a folder\r\n  Ctrl+D\tDisassemble\r\n  Alt+Enter\tAttributes\r\n  Del\tDelete\r\n  Ctrl+Z, Ctrl+Y\tUndo, redo\r\n  Ctrl+B\tBoot sector\r\n  Ctrl+P\tConvert picture to ST format\r\n\r\n"
+    L"More tools\r\n  Disk, Boot menu maker makes a menu that starts the games on the disk,\r\n  with a live preview. Open it again later to change the menu.\r\n  Disk, Check for viruses looks at the boot sector. It is also checked when\r\n  you open a disk.\r\n  Floppy, Read many floppies saves one disk after the other.\r\n\r\n"
+    L"Keys\r\n  Enter\tOpen a folder, or view a file\r\n  Backspace\tGo up a folder\r\n  F2\tRename\r\n  F3\tView\r\n  F4\tEdit (text or hex)\r\n  F5\tTest in the emulator\r\n  F6, Ctrl+U\tUnpack\r\n  F7\tNew folder\r\n  Ctrl+E\tExtract the selected files\r\n  Ctrl+Shift+E\tExtract all files\r\n  Ins\tAdd files\r\n  Shift+Ins\tAdd a folder\r\n  Ctrl+D\tDisassemble\r\n  Alt+Enter\tAttributes\r\n  Del\tDelete\r\n  Ctrl+Z, Ctrl+Y\tUndo, redo\r\n  Ctrl+B\tBoot sector\r\n  Ctrl+M\tBoot menu maker\r\n  Ctrl+P\tConvert picture to ST format\r\n\r\n"
     L"In the hex and text editors\r\n  Ctrl+F finds, F3 finds the next one, Ctrl+S saves, Esc closes.\r\n  In hex, Tab switches between numbers and letters. Start a search with $ for hex, like $4E 75.";
 
 // ------------------------------------------------------------ preview pane
@@ -413,7 +432,7 @@ static const Btn BTN[] = {
     { A_NEW, L"New", CM_NEW, 0, false, L"Create an empty disk" }, { A_OPEN, L"Open", CM_OPEN, 0, false, L"Open an ST, MSA, DIM or STX disk image" }, { A_SAVE, L"Save", CM_SAVE, 1, false, L"Save the disk image" }, { A_FLOPPY, L"Floppy", CM_FLOPPY, 0, false, L"Read or write a real floppy with a Greaseweazle" },
     { A_ADD, L"Add", CM_ADD, 2, true, L"Copy files from Windows onto the disk" }, { A_ADDDIR, L"Add folder", CM_ADDFOLDER, 2, false, L"Copy a whole folder from Windows onto the disk" }, { A_EXTRACT, L"Extract", CM_EXTRACT, 4, false, L"Copy the selected files to Windows" }, { A_FOLDER, L"New folder", CM_NEWFOLDER, 2, false, L"Make an empty folder on the disk" }, { A_DELETE, L"Delete", CM_DELETE, 4, false, L"Delete the selected files" },
     { A_VIEW, L"View", CM_VIEW, 3, true, L"Look at the file in its own window" }, { A_EDIT, L"Edit", CM_EDIT, 3, false, L"Change the file as text or hex" }, { A_UNPACK, L"Unpack", CM_UNPACK, 3, false, L"Unpack a crunched file or an archive" }, { A_PICTURE, L"Picture", CM_PICTURE, 2, false, L"Convert a PC picture to ST format and put it on the disk" },
-    { A_BOOT, L"Boot", CM_BOOT, 1, true, L"Look at the boot sector, or add a boot message" }, { A_CHECK, L"Check", CM_CHECK, 1, false, L"Look for errors on the disk" }, { A_TEST, L"Test", CM_TEST, 1, false, L"Start the disk in Hatari or STEEM" },
+    { A_BOOT, L"Boot", CM_BOOT, 1, true, L"Look at the boot sector, or add a boot message" }, { A_MENU, L"Boot menu", CM_BOOTMENU, 2, false, L"Make a menu that starts the games on this disk" }, { A_CHECK, L"Check", CM_CHECK, 1, false, L"Look for errors on the disk" }, { A_TEST, L"Test", CM_TEST, 1, false, L"Start the disk in Hatari or STEEM" },
 };
 static int hot = -1, down = -1;
 static RECT btnRect(int i) { RECT c; GetClientRect(hBar, &c); int n = sizeof BTN / sizeof *BTN, gaps = 3 * sc(13), w = std::min((int)(c.right - sc(12) - gaps) / n, sc(66)), x = sc(6); for (int k = 0; k <= i; k++) { if (BTN[k].gap) x += sc(13); if (k < i) x += w; } return { x, sc(4), x + w, c.bottom - sc(5) }; }
@@ -459,7 +478,7 @@ static std::vector<std::string> filesOn(const std::vector<int>& tracks) { std::v
 static void floppyRead() {
     if (!okToLose()) return; FloppyJob j; j.kind = FloppyJob::READ; if (!floppyRun(hMain, j)) return; floppyReport = j.report(floppyTime()); if (!j.ok) { if (!j.error.empty()) errorBox(hMain, j.error); else status(L"Reading was stopped."); return; }
     Disk d; try { d.load(j.disk.img, "ST"); } catch (Err& e) { errorBox(hMain, e.what()); return; } d.geo = j.disk.geo; std::string l = d.dos ? d.label() : ""; for (char& c : l) if ((unsigned char)c < 32 || strchr("./\\:*?\"<>|", c)) c = '_'; A.msa = false; bool same = d.img == j.disk.img; setDisk(std::move(d), L"", (l.empty() ? L"Floppy" : stW(l)) + L".st", false); onFloppy = j.disk; haveFloppy = same; int bad = onFloppy.badSectors(), kept = 0; for (auto k : onFloppy.kept) kept += k;
-    if (!bad) { status(L"The floppy was read. Save keeps it as a disk image on your PC."); MessageBeep(MB_OK); return; }
+    if (!bad) { status(L"The floppy was read. Save keeps it as a disk image on your PC."); MessageBeep(MB_OK); lookForVirus(); return; }
     std::vector<uint8_t> b; for (auto g : onFloppy.good) b.push_back(!g); auto f = filesUsing(A.disk, b); if (!f.empty()) { floppyReport += "\nDamaged:\n"; for (auto& x : f) floppyReport += "  " + narrow(stW(x)) + "\n"; } status(wfmt(L"%d sector(s) could not be read.", bad));
     ask(hMain, wfmt(L"%d sector(s) of this floppy could not be read correctly.", bad) + (kept ? wfmt(L" %d had a wrong checksum, and what was read has been kept.", kept) : L"") + (bad > kept ? wfmt(L" %d could not be read at all and are filled with zeros.", bad - kept) : L"") + (f.empty() ? L"\n\nNo files use them." : L"\n\nDamaged:" + few(f)) + L"\n\nCleaning the drive's heads, or another drive, may help. Floppy > Report on the last read or write says more about each one.", MB_OK | MB_ICONWARNING);
 }
@@ -487,7 +506,7 @@ static bool floppyBack() {
 }
 static void initMenu(HMENU m) {
     bool dos = A.open && A.disk.dos; auto v = dos ? selected() : std::vector<DirEnt>(); bool file = v.size() == 1 && !v[0].isDir(); auto en = [&](int id, bool on) { EnableMenuItem(m, id, on ? MF_ENABLED : MF_GRAYED); };
-    for (int i : { CM_SAVE, CM_SAVEAS, CM_BOOT, CM_CHECK, CM_SECTORS, CM_PROPS, CM_TEST }) en(i, A.open); en(CM_FL_WRITE, A.open); en(CM_FL_UPDATE, floppyChanged()); en(CM_FL_REPORT, !floppyReport.empty()); for (int i : { CM_ADD, CM_ADDFOLDER, CM_EXTRACTALL, CM_NEWFOLDER, CM_NEWTEXT, CM_LABEL, CM_UNDEL, CM_PICTURE, CM_PASTEPIC, CM_PASTE, CM_SELALL }) en(i, dos); for (int i : { CM_EXTRACT, CM_DELETE, CM_COPY, CM_ATTR }) en(i, !v.empty()); en(CM_RENAME, v.size() == 1); for (int i : { CM_VIEW, CM_EDIT, CM_EDITHEX, CM_UNPACK, CM_UPXUNPACK, CM_AUTORUN, CM_DISASM }) en(i, file); en(CM_SAVEPNG, file && (P.pic.ok() || P.snd.ok())); bool prg = false; for (auto& e : v) prg |= !e.isDir() && isPrgName(e.name); en(CM_CRUNCH, prg); en(CM_UPXPACK, prg);
+    for (int i : { CM_SAVE, CM_SAVEAS, CM_BOOT, CM_CHECK, CM_SECTORS, CM_PROPS, CM_TEST }) en(i, A.open); en(CM_FL_WRITE, A.open); en(CM_FL_UPDATE, floppyChanged()); en(CM_FL_REPORT, !floppyReport.empty()); for (int i : { CM_ADD, CM_ADDFOLDER, CM_EXTRACTALL, CM_NEWFOLDER, CM_NEWTEXT, CM_LABEL, CM_UNDEL, CM_PICTURE, CM_PASTEPIC, CM_PASTE, CM_SELALL }) en(i, dos); for (int i : { CM_EXTRACT, CM_DELETE, CM_COPY, CM_ATTR }) en(i, !v.empty()); en(CM_RENAME, v.size() == 1); for (int i : { CM_VIEW, CM_EDIT, CM_EDITHEX, CM_UNPACK, CM_UPXUNPACK, CM_AUTORUN, CM_DISASM }) en(i, file); for (int i : { CM_PACKDATA, CM_MAKEZIP }) en(i, !v.empty()); en(CM_BOOTMENU, dos); en(CM_VIRUS, A.open); en(CM_SAVEPNG, file && (P.pic.ok() || P.snd.ok())); bool prg = false; for (auto& e : v) prg |= !e.isDir() && isPrgName(e.name); en(CM_CRUNCH, prg); en(CM_UPXPACK, prg);
     for (int i = 0, n = GetMenuItemCount(m); i < n; i++) if (HMENU q = GetSubMenu(m, i); q && GetMenuItemID(q, 0) == CM_CRUNCH) EnableMenuItem(m, i, MF_BYPOSITION | (prg ? MF_ENABLED : MF_GRAYED));
     int now = S.packAsk ? CM_PK_ASK : S.pack == 1 ? CM_PK_BUILTIN : S.pack == 2 ? CM_PK_UPX : CM_PK_NEVER; for (int i = CM_PK_ASK; i <= CM_PK_NEVER; i++) CheckMenuItem(m, i, i == now ? MF_CHECKED : MF_UNCHECKED); for (int i = 0; i < 3; i++) CheckMenuItem(m, CM_PI_ASK + i, i == S.picAdd ? MF_CHECKED : MF_UNCHECKED);
     if (GetMenuState(m, CM_UNDO, MF_BYCOMMAND) != (UINT)-1) { ModifyMenuW(m, CM_UNDO, MF_BYCOMMAND | MF_STRING | (undoS.empty() ? MF_GRAYED : 0), CM_UNDO, ((undoS.empty() ? std::wstring(L"&Undo") : L"&Undo " + undoS.back().what) + L"\tCtrl+Z").c_str()); ModifyMenuW(m, CM_REDO, MF_BYCOMMAND | MF_STRING | (redoS.empty() ? MF_GRAYED : 0), CM_REDO, ((redoS.empty() ? std::wstring(L"&Redo") : L"&Redo " + redoS.back().what) + L"\tCtrl+Y").c_str()); }
@@ -508,7 +527,7 @@ static void command(int id) {
     case CM_VIEW: doView(); break; case CM_EDIT: doEdit(false); break; case CM_EDITHEX: doEdit(true); break; case CM_UNPACK: doUnpack(); break; case CM_CRUNCH: crunchSel(1); break; case CM_UPXPACK: crunchSel(2); break; case CM_DISASM: doDisasm(); break; case CM_UPXUNPACK: crunchOne(2, false); break; case CM_PK_ASK: S.packAsk = true; saveSettings(); status(L"It will ask when you add programs."); break; case CM_PK_NEVER: S.packAsk = false; S.pack = 0; saveSettings(); status(L"Programs are added as they are."); break; case CM_PK_BUILTIN: S.packAsk = false; S.pack = 1; saveSettings(); status(L"Programs are crunched with the built-in packer when you add them."); break;
     case CM_PK_UPX: if (findExe(S.upx, L"Where is upx.exe?")) { S.packAsk = false; S.pack = 2; saveSettings(); status(L"Programs are crunched with UPX when you add them."); } break; case CM_PICTURE: addPicture(false); break; case CM_PASTEPIC: pastePicture(); break; case CM_PI_ASK: case CM_PI_ALWAYS: case CM_PI_NEVER: S.picAdd = id - CM_PI_ASK; saveSettings(); status(S.picAdd == 1 ? L"Pictures are converted to ST format when you add them." : S.picAdd ? L"Pictures are added as they are." : L"It will ask when you add pictures."); break; case CM_SAVEPNG: doSavePng(); break;
     case CM_BOOT: if (needDisk()) { Disk d = A.disk; if (bootDlg(hMain, d)) { change(L"boot sector", [&] { A.disk.img = d.img; }); refresh(); } } break;
-    case CM_CHECK: doCheck(); break; case CM_FL_READ: floppyRead(); break; case CM_FL_UPDATE: floppyBack(); break; case CM_FL_WRITE: floppyWrite(); break; case CM_FL_SETUP: floppySetup(hMain); break; case CM_FL_REPORT: { std::wstring t; for (wchar_t c : wide(floppyReport)) { if (c == L'\n') t += L'\r'; t += c; } if (!t.empty()) reportDlg(hMain, L"Floppy report", t, false); break; } case CM_FLOPPY: floppyMenu(); break; case CM_PROPS: doProps(); break; case CM_AUTORUN: doAutorun(); break;
+    case CM_CHECK: doCheck(); break; case CM_VIRUS: if (needDisk() && virusWindow(*winHost(hMain), A.disk, false)) cleanVirus(); break; case CM_BOOTMENU: doBootMenu(); break; case CM_PACKDATA: doPackData(); break; case CM_MAKEZIP: doZip(); break; case CM_FL_MANY: manyFloppies(*winHost(hMain)); break; case CM_FL_READ: floppyRead(); break; case CM_FL_UPDATE: floppyBack(); break; case CM_FL_WRITE: floppyWrite(); break; case CM_FL_SETUP: floppySetup(hMain); break; case CM_FL_REPORT: { std::wstring t; for (wchar_t c : wide(floppyReport)) { if (c == L'\n') t += L'\r'; t += c; } if (!t.empty()) reportDlg(hMain, L"Floppy report", t, false); break; } case CM_FLOPPY: floppyMenu(); break; case CM_PROPS: doProps(); break; case CM_AUTORUN: doAutorun(); break;
     case CM_LABEL: if (needDos()) { s = stW(A.disk.label()); if (inputDlg(hMain, L"Disk label", L"Label (up to 11 letters, empty for none):", s, 11)) { uint16_t d, t; nowSt(d, t); if (change(L"disk label", [&] { A.disk.setLabel(wSt(s), d, t); })) refresh(); } } break;
     case CM_SECTORS: if (needDisk()) { Bytes b = A.disk.img; if (editHexWin(hMain, A.title + L" - Edit sectors", b, false, A.disk.geo.spt, A.disk.geo.sides) && b != A.disk.img) { change(L"editing sectors", [&] { A.disk.img = b; A.disk.note.clear(); A.disk.mount(); }); A.cwd.clear(); refresh(); } } break;
     case CM_UNDEL: if (needDos()) { Disk d = A.disk; if (undeleteDlg(hMain, d, curDir())) { change(L"undeleting", [&] { A.disk.img = d.img; }); refresh(); } } break;
@@ -526,7 +545,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         hPrev = mk(L"STPreview", WS_CLIPCHILDREN, h); hTabs = mk(WC_TABCONTROLW, 0, hPrev); SendMessageW(hTabs, WM_SETFONT, (WPARAM)uiFont, 0); int i = 0; for (auto t : { L"Preview", L"Hex", L"68000 code" }) { TCITEMW c{}; c.mask = TCIF_TEXT; c.pszText = (LPWSTR)t; SendMessageW(hTabs, TCM_INSERTITEMW, i++, (LPARAM)&c); }
         hText = mk(L"EDIT", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | ES_NOHIDESEL, hPrev, WS_EX_CLIENTEDGE); SendMessageW(hText, WM_SETFONT, (WPARAM)monoFont, 0); SendMessageW(hText, EM_SETLIMITTEXT, 0x7FFFFFFE, 0); SendMessageW(hText, EM_SETMARGINS, EC_LEFTMARGIN, sc(6)); hCode = mk(L"EDIT", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL | WS_VSCROLL | WS_HSCROLL | ES_NOHIDESEL, hPrev, WS_EX_CLIENTEDGE); SendMessageW(hCode, WM_SETFONT, (WPARAM)monoFont, 0); SendMessageW(hCode, EM_SETLIMITTEXT, 0x7FFFFFFE, 0); SendMessageW(hCode, EM_SETMARGINS, EC_LEFTMARGIN, sc(6)); hHex = mk(L"STHexView", WS_VSCROLL, hPrev, WS_EX_CLIENTEDGE); hPic = mk(L"STATIC", SS_OWNERDRAW, hPrev); hPlay = mk(L"BUTTON", 0, hPrev); SetWindowTextW(hPlay, L"Play"); SendMessageW(hPlay, WM_SETFONT, (WPARAM)uiFont, 0);
         RegisterDragDrop(h, &dropTgt);
-        HMENU z = GetSubMenu(GetSubMenu(GetMenu(h), 3), 7); if (z) { DeleteMenu(z, 0, MF_BYPOSITION); for (int k = 0; k < NFORMATS; k++) AppendMenuW(z, MF_STRING, CM_RESIZE0 + k, FORMATS[k].name); } recentMenu(); refresh(); return 0;
+        HMENU z = GetSubMenu(GetSubMenu(GetMenu(h), 3), 9); if (z) { DeleteMenu(z, 0, MF_BYPOSITION); for (int k = 0; k < NFORMATS; k++) AppendMenuW(z, MF_STRING, CM_RESIZE0 + k, FORMATS[k].name); } recentMenu(); refresh(); return 0;
     }
     case WM_SIZE: if (w != SIZE_MINIMIZED) layout(); return 0;
     case WM_GETMINMAXINFO: ((MINMAXINFO*)l)->ptMinTrackSize = { sc(700), sc(440) }; return 0;
@@ -538,7 +557,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP: pend = false; loadPreview(); return 0;
     case WM_APP + 1: { std::wstring* p = (std::wstring*)l; openPath(*p); delete p; return 0; }
     case WM_APP + 2: { // finished renaming in the list
-        std::unique_ptr<std::wstring> t((std::wstring*)l); if (w >= A.items.size()) return 0; DirEnt e = A.items[w]; std::string n = upper(wSt(*t)); if (n != e.name && change(L"renaming " + stW(e.name), [&] { A.disk.rename(curDir(), e, n); })) refresh(n); return 0; }
+        std::unique_ptr<std::wstring> t((std::wstring*)l); if (w >= A.items.size()) return 0; DirEnt e = A.items[w]; std::string n = upper(wSt(*t)); int follow = 0; if (n != e.name && change(L"renaming " + stW(e.name), [&] { A.disk.rename(curDir(), e, n); follow = menuFollow(A.disk, here(e.name), here(n)); })) { refresh(n); if (follow) status(L"The boot menu on this disk starts it by its new name now."); } return 0; }
     case WM_NOTIFY: {
         NMHDR* n = (NMHDR*)l; if (n->hwndFrom != hList) break;
         switch (n->code) {

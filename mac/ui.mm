@@ -54,7 +54,7 @@ std::string saveFile(const std::string& title, const std::string& name, const st
 - (BOOL)performDragOperation:(id)i { Fn f = onBoard ? (*onBoard)([i draggingPasteboard]) : nullptr; if (!f) return NO; [self later:f]; return YES; }
 - (void)later:(Fn)f { delete wait; wait = new Fn(f); [self performSelector:@selector(now:) withObject:nil afterDelay:0 inModes:[NSArray arrayWithObjects:NSDefaultRunLoopMode, NSModalPanelRunLoopMode, nil]]; }     // the drag has to finish first
 - (void)every:(Fn)f { delete tick; tick = new Fn(f); [self again:nil]; }        // ten times a second, also in a modal window
-- (void)again:(id)x { if (!tick) return; Fn f = *tick; f(); if (tick) [self performSelector:@selector(again:) withObject:nil afterDelay:0.1 inModes:[NSArray arrayWithObjects:NSDefaultRunLoopMode, NSModalPanelRunLoopMode, nil]]; }
+- (void)again:(id)x { if (!tick) return; Fn f = *tick; f(); if (tick) [self performSelector:@selector(again:) withObject:nil afterDelay:step > 0 ? step : 0.1 inModes:[NSArray arrayWithObjects:NSDefaultRunLoopMode, NSModalPanelRunLoopMode, nil]]; }
 - (void)now:(id)x { if (!wait) return; Fn f = *wait; delete wait; wait = nullptr; [(id)NSApp activateIgnoringOtherApps:YES]; f(); }
 - (void)resizeSubviewsWithOldSize:(NSSize)s { if (onLayout) (*onLayout)(); else [super resizeSubviewsWithOldSize:s]; }
 @end

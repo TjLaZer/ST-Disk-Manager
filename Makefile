@@ -8,8 +8,8 @@ CXXFLAGS = -std=c++20 $(COMMON)
 LIBSRC = $(wildcard $(T)/ancient/src/*.cpp $(T)/ancient/src/common/*.cpp)
 # lhasa includes its decoder templates itself
 LHA = $(filter-out %/lh_new_decoder.c %/tree_decode.c %/bit_stream_reader.c %/pma_common.c,$(wildcard $(T)/lhasa/*.c))
-ENG = src/disk.cpp src/disasm.cpp src/media.cpp src/pack.cpp src/crunch.cpp src/floppy.cpp
-GUI = src/gui.cpp src/dialogs.cpp src/art.cpp
+ENG = src/disk.cpp src/disasm.cpp src/media.cpp src/pack.cpp src/crunch.cpp src/floppy.cpp src/bootmenu.cpp src/extras.cpp src/st/stcode.c src/st/stmake.c src/st/stview.c
+GUI = src/gui.cpp src/dialogs.cpp src/art.cpp src/winui.cpp
 o = $(patsubst %,$(B)/%.o,$(1))
 ENGINE = $(call o,$(ENG) $(LIBSRC) $(LHA) $(wildcard $(T)/miniz/*.c))
 
@@ -22,7 +22,10 @@ $(B)/engine.a: $(ENGINE)
 $(B)/app.res.o: src/app.rc src/resource.h src/app.ico src/app.manifest
 	@mkdir -p $(@D)
 	$(CROSS)windres -c 65001 -Isrc $< $@
-$(B)/%.cpp.o: %.cpp $(wildcard src/*.h)
+$(B)/src/st/%.c.o: src/st/%.c $(wildcard src/st/*)
+	@mkdir -p $(@D)
+	$(CROSS)gcc $(COMMON) -w -fno-strict-aliasing -c $< -o $@
+$(B)/%.cpp.o: %.cpp $(wildcard src/*.h) src/st/cfg.h
 	@mkdir -p $(@D)
 	$(CROSS)g++ $(CXXFLAGS) -c $< -o $@
 $(B)/%.c.o: %.c

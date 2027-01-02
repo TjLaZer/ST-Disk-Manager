@@ -13,7 +13,7 @@ static inline NSPoint NSMakePoint(CGFloat x, CGFloat y) { return { x, y }; } sta
 static inline BOOL NSPointInRect(NSPoint p, NSRect r) { return p.x >= r.origin.x && p.x < r.origin.x + r.size.width && p.y >= r.origin.y && p.y < r.origin.y + r.size.height; }
 enum : NSInteger { NSNotFound = 0x7fffffffffffffffL };
 typedef NSInteger NSApplicationActivationPolicy, NSTableViewStyle, NSWindowTabbingMode; typedef const struct __CFData* CFDataRef; typedef const struct __CFDictionary* CFDictionaryRef;
-typedef NSUInteger NSTableViewColumnAutoresizingStyle, NSButtonType, NSBezelStyle, NSCompositingOperation, NSBorderType;
+typedef NSUInteger NSTableViewColumnAutoresizingStyle, NSButtonType, NSBezelStyle, NSImageInterpolation, NSCompositingOperation, NSBorderType;
 enum { NSUTF8StringEncoding = 4, NSBackingStoreBuffered = 2 };
 enum : NSUInteger { NSWindowStyleMaskTitled = 1, NSWindowStyleMaskClosable = 2, NSWindowStyleMaskMiniaturizable = 4, NSWindowStyleMaskResizable = 8 };
 enum : NSUInteger { NSEventModifierFlagShift = 1 << 17, NSEventModifierFlagControl = 1 << 18, NSEventModifierFlagOption = 1 << 19, NSEventModifierFlagCommand = 1 << 20 };
@@ -72,7 +72,7 @@ typedef NSUInteger NSEventType;
 @interface NSImageCell : NSCell @end
 @interface NSButton : NSControl - (void)setTitle:(NSString*)s; - (void)setButtonType:(NSUInteger)t; - (void)setBezelStyle:(NSUInteger)b; - (void)setKeyEquivalent:(NSString*)k; - (NSInteger)state; - (void)setState:(NSInteger)s; - (void)setAllowsMixedState:(BOOL)b; - (void)performClick:(id)s; @end
 @interface NSTextField : NSControl - (void)setEditable:(BOOL)b; - (void)setSelectable:(BOOL)b; - (void)setBordered:(BOOL)b; - (void)setBezeled:(BOOL)b; - (void)setDrawsBackground:(BOOL)b; - (void)setDelegate:(id)d; - (void)selectText:(id)s;  - (void)setAlignment:(NSUInteger)a; @end
-@interface NSPopUpButton : NSButton - (id)initWithFrame:(NSRect)r pullsDown:(BOOL)p; - (void)addItemWithTitle:(NSString*)s; - (NSInteger)indexOfSelectedItem; - (void)selectItemAtIndex:(NSInteger)i; @end
+@interface NSPopUpButton : NSButton - (id)initWithFrame:(NSRect)r pullsDown:(BOOL)p; - (void)addItemWithTitle:(NSString*)s; - (NSInteger)indexOfSelectedItem; - (void)selectItemAtIndex:(NSInteger)i; - (void)removeAllItems; @end
 @interface NSSlider : NSControl - (void)setMinValue:(double)v; - (void)setMaxValue:(double)v; - (void)setDoubleValue:(double)v; - (double)doubleValue; - (void)setContinuous:(BOOL)b; @end
 @interface NSSegmentedControl : NSControl - (void)setSegmentCount:(NSInteger)n; - (void)setLabel:(NSString*)s forSegment:(NSInteger)i; - (void)setWidth:(CGFloat)w forSegment:(NSInteger)i; - (NSInteger)selectedSegment; - (void)setSelectedSegment:(NSInteger)i; @end
 @interface NSScrollView : NSView - (void)setDocumentView:(NSView*)v; - (void)setHasVerticalScroller:(BOOL)b; - (void)setHasHorizontalScroller:(BOOL)b; - (void)setBorderType:(NSUInteger)t; - (void)setAutohidesScrollers:(BOOL)b; - (NSSize)contentSize; - (void)setBackgroundColor:(NSColor*)c; - (void)setDrawsBackground:(BOOL)b; @end
@@ -100,3 +100,4 @@ CGImageSourceRef CGImageSourceCreateWithData(CFTypeRef d, CFTypeRef o); CGImageR
 CGColorSpaceRef CGColorSpaceCreateWithName(CFTypeRef n); CGContextRef CGBitmapContextCreate(void* d, size_t w, size_t h, size_t bpc, size_t bpr, CGColorSpaceRef s, uint32_t info); void CGContextDrawImage(CGContextRef c, CGRect r, CGImageRef i); void CGContextRelease(CGContextRef c); void CGColorSpaceRelease(CGColorSpaceRef s); void CGContextSetRGBFillColor(CGContextRef c, CGFloat r, CGFloat g, CGFloat b, CGFloat a); void CGContextFillRect(CGContextRef c, CGRect r);
 extern NSString *const kCGImageSourceCreateThumbnailFromImageAlways, *const kCGImageSourceCreateThumbnailWithTransform, *const kCGImageSourceThumbnailMaxPixelSize, *const kCGColorSpaceSRGB;
 }
+@interface NSScreen : NSObject + (id)mainScreen; - (NSRect)visibleFrame; @end

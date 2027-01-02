@@ -564,8 +564,8 @@ void Disk::setBootMessage(const std::string& text, bool clear, bool wait, int bg
     Bytes c; auto w = [&](unsigned v) { c.push_back(v >> 8); c.push_back(v); };
     bool col = bg >= 0 && fg >= 0;
     if (col) {
-        if (wait) { w(0x3F38); w(0x8240); w(0x3F38); w(0x8246); w(0x3F38); w(0x825E); }     // move.w colour,-(sp)
-        w(0x31FC); w(bg); w(0x8240); w(0x31FC); w(fg); w(0x8246); w(0x31FC); w(fg); w(0x825E);  // move.w #x,colour
+        if (wait) { w(0x3F38); w(0x8240); w(0x3F38); w(0x8246); w(0x3F38); w(0x825E); }     // move.w color,-(sp)
+        w(0x31FC); w(bg); w(0x8240); w(0x31FC); w(fg); w(0x8246); w(0x31FC); w(fg); w(0x825E);  // move.w #x,color
     }
     w(0x487A); size_t fix = c.size(); w(0);                         // pea     text(pc)
     w(0x3F3C); w(9); w(0x4E41); w(0x5C8F);                          // Cconws
